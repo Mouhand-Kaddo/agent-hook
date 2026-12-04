@@ -101,8 +101,8 @@ fn check_rules_file(path: &Path, explicit: bool) -> CheckItem {
             if !root.is_obj() {
                 errors.push("top-level JSON value must be an object".into());
             } else {
-                if root.has_dup_keys() {
-                    errors.push("object contains duplicate keys".into());
+                if let Some(dup) = root.first_dup_key_path() {
+                    errors.push(format!("duplicate JSON key '{dup}'"));
                 }
                 if let JVal::Obj(members) = &root {
                     for (k, _) in members {
@@ -224,10 +224,15 @@ fn check_json_agent_config(target: &str, path: &Path) -> CheckItem {
             };
         }
     };
-    let mut warnings = Vec::new();
-    if parsed.has_dup_keys() {
-        warnings.push("top-level JSON contains duplicate keys".into());
+    if let Some(dup) = parsed.first_dup_key_path() {
+        return CheckItem {
+            target: target.into(),
+            path: path_str,
+            status: "error",
+            messages: vec![format!("duplicate JSON key '{dup}'")],
+        };
     }
+    let mut warnings = Vec::new();
     let text = String::from_utf8_lossy(&bytes);
     if !text.contains("agent-hook") {
         warnings.push("file does not reference agent-hook".into());
@@ -423,6 +428,20 @@ mod tests {
         fs::set_permissions(&good, fs::Permissions::from_mode(0o600)).unwrap();
         let item = check_rules_file(&good, true);
         assert_eq!(item.status, "ok");
+
+        let nested_dup = dir.join("settings.json");
+        fs::write(
+            &nested_dup,
+            r#"{"hooks":{"PostToolUse":[{"command":"agent-hook"}],"PostToolUse":[]}}"#,
+        )
+        .unwrap();
+        let item = check_json_agent_config("claude", &nested_dup);
+        assert_eq!(item.status, "error");
+        assert!(
+            item.messages
+                .iter()
+                .any(|m| m.contains("hooks.PostToolUse"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -6,9 +6,11 @@
 //!    commands) and generated diff hunks (lockfiles, `.min.js`, `.min.css`, `.map`).
 //!
 //! Outside generated-diff hunks, every line holding a guard word or a `file:line` location
-//! survives verbatim. Both filter mode (`cmd | agent-hook compact`) and Claude Code
-//! `PostToolUse(Bash)` hook mode (`agent-hook compact --hook`) fail open on oversized (> 4 MiB),
-//! non-UTF-8, or NUL-containing input.
+//! survives verbatim (consecutive identical copies collapse to first + count + last so retry
+//! error storms cannot flood context while the exact failure text and count stay visible). Both
+//! filter mode (`cmd | agent-hook compact`) and Claude Code `PostToolUse(Bash)` hook mode
+//! (`agent-hook compact --hook`) fail open on oversized (> 4 MiB), non-UTF-8, or NUL-containing
+//! input.
 
 use crate::strict_json::{MemberLookup, emit_json_string, parse_strict};
 use std::io::{self, Read, Write};

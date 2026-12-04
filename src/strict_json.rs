@@ -64,6 +64,52 @@ impl JVal {
         keys.windows(2).any(|w| w[0] == w[1])
     }
 
+    /// Recursively checks objects and arrays for any duplicate key, returning the dotted path
+    /// (e.g. `hooks.PostToolUse` or `top-level 'foo'`) of the first duplicate found.
+    pub fn first_dup_key_path(&self) -> Option<String> {
+        self.find_dup_key_path("")
+    }
+
+    fn find_dup_key_path(&self, prefix: &str) -> Option<String> {
+        match self {
+            JVal::Obj(members) => {
+                if members.len() >= 2 {
+                    let mut seen = std::collections::HashSet::with_capacity(members.len());
+                    for (k, _) in members {
+                        if !seen.insert(k.as_str()) {
+                            return Some(if prefix.is_empty() {
+                                k.clone()
+                            } else {
+                                format!("{prefix}.{k}")
+                            });
+                        }
+                    }
+                }
+                for (k, v) in members {
+                    let child = if prefix.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{prefix}.{k}")
+                    };
+                    if let Some(dup) = v.find_dup_key_path(&child) {
+                        return Some(dup);
+                    }
+                }
+                None
+            }
+            JVal::Arr(items) => {
+                for (idx, item) in items.iter().enumerate() {
+                    let child = format!("{prefix}[{idx}]");
+                    if let Some(dup) = item.find_dup_key_path(&child) {
+                        return Some(dup);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
     pub fn member(&self, key: &str) -> MemberLookup<'_> {
         let JVal::Obj(members) = self else {
             return MemberLookup::Missing;

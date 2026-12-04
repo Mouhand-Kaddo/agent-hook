@@ -347,7 +347,14 @@ fn audit_text(opts: &AuditOpts<'_>, buf: &[u8]) -> (i32, Vec<u8>, String) {
 enum SegKind {
     Tool,
     System,
+    SystemMsg,
     Msg,
+}
+
+impl SegKind {
+    fn is_system(self) -> bool {
+        matches!(self, SegKind::System | SegKind::SystemMsg)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -387,7 +394,7 @@ impl Request {
         match s.kind {
             SegKind::System => "system".to_string(),
             SegKind::Tool => format!("tools[{}]", s.index),
-            SegKind::Msg => format!("messages[{}]", s.index),
+            SegKind::SystemMsg | SegKind::Msg => format!("messages[{}]", s.index),
         }
     }
 
@@ -462,9 +469,17 @@ fn build_request(line: &[u8]) -> Result<Request, &'static str> {
         canonical.push(b'\n');
     }
     for (idx, item) in msgs.iter().enumerate() {
+        let is_sys_role = matches!(
+            item.member("role"),
+            MemberLookup::Found(v) if matches!(v.as_str(), Some("system" | "developer"))
+        );
         segs.push(Seg {
             start: canonical.len(),
-            kind: SegKind::Msg,
+            kind: if is_sys_role {
+                SegKind::SystemMsg
+            } else {
+                SegKind::Msg
+            },
             index: idx,
         });
         item.emit_compact(&mut canonical, Some("cache_control"));
@@ -603,9 +618,7 @@ fn audit_trace<R: BufRead>(
                         } else {
                             "tool-change"
                         }
-                    } else if cur.segs[si].kind == SegKind::System
-                        || p.segs[pi].kind == SegKind::System
-                    {
+                    } else if cur.segs[si].kind.is_system() || p.segs[pi].kind.is_system() {
                         "system-edit"
                     } else {
                         "history-edit"
@@ -925,5 +938,25 @@ mod tests {
         assert_eq!(rc, 1);
         let txt = String::from_utf8(out).unwrap();
         assert!(txt.contains("\"cause\":\"tool-reorder\""));
+    }
+
+    #[test]
+    fn openai_system_role_message_edit_reports_system_edit() {
+        let trace = concat!(
+            "{\"model\":\"gpt-5\",\"messages\":[{\"role\":\"system\",\"content\":\"Rules v1\"},{\"role\":\"user\",\"content\":\"hi\"}]}\n",
+            "{\"model\":\"gpt-5\",\"messages\":[{\"role\":\"system\",\"content\":\"Rules v2\"},{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}]}\n",
+        );
+        let opts = AuditOpts {
+            json: true,
+            check: false,
+            pricing: PRESETS[1],
+            path: "-",
+        };
+        let mut reader = BufReader::new(trace.as_bytes());
+        let (rc, out, _) = run_audit_reader(&opts, &mut reader);
+        assert_eq!(rc, 1);
+        let txt = String::from_utf8(out).unwrap();
+        assert!(txt.contains("\"segment\":\"messages[0]\""));
+        assert!(txt.contains("\"cause\":\"system-edit\""));
     }
 }
