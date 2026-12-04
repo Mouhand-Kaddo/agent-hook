@@ -23,14 +23,13 @@
         ]
       }
     ],
-    "PostToolUse": [
+    "Stop": [
       {
-        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "agent-hook --agent codex post-tool",
-            "timeout": 5
+            "command": "agent-hook --agent codex stop-check",
+            "timeout": 60
           }
         ]
       }

@@ -1,28 +1,26 @@
-// Global Pi extension delegating tool_call safety & pkill/pgrep self-match
-// rewriting to the compiled Rust `agent-hook` binary (~0.6ms direct exec).
 // @ts-nocheck
-
 import { execFileSync } from "node:child_process";
 
 const BIN = process.env.AGENT_HOOK_BIN || "agent-hook";
 const MONITORED_TOOLS = new Set(["bash", "write", "edit", "read"]);
 
-function callAgentHook(subcmd, payload) {
+function callAgentHook(subcmd, payload, timeout = 4000) {
   try {
     const out = execFileSync(BIN, ["--agent", "pi", subcmd], {
       input: JSON.stringify(payload),
       encoding: "utf8",
-      timeout: 4000,
+      timeout,
       stdio: ["pipe", "pipe", "pipe"],
     }).trim();
     return out ? JSON.parse(out) : null;
   } catch {
-    // Fail open if binary is temporarily unavailable during rebuilds
     return null;
   }
 }
 
 export default function (pi) {
+  let stopHookActive = false;
+
   pi.on("tool_call", (event, ctx) => {
     const tool = String(event?.toolName || event?.tool || "").toLowerCase();
     if (!MONITORED_TOOLS.has(tool)) return;
@@ -45,5 +43,37 @@ export default function (pi) {
         reason: `agent-hook blocked: ${res.reason || "policy violation"}`,
       };
     }
+  });
+
+  pi.on("agent_before_settle", (event, ctx) => {
+    const res = callAgentHook(
+      "stop-check",
+      {
+        session_id: ctx?.sessionManager?.getSessionId?.() || "pi",
+        stop_hook_active: stopHookActive,
+        cwd: ctx?.cwd || process.cwd(),
+      },
+      30000
+    );
+    if (res?.decision === "block" && res.reason) {
+      stopHookActive = true;
+      return {
+        entries: [
+          ...(event?.entries || []),
+          {
+            type: "custom_message",
+            customType: "agent-hook-stop-check",
+            content: res.reason,
+            display: true,
+          },
+        ],
+        continue: true,
+      };
+    }
+    stopHookActive = false;
+  });
+
+  pi.on("agent_settled", () => {
+    stopHookActive = false;
   });
 }

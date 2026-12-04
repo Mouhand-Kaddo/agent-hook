@@ -23,17 +23,21 @@
         ]
       }
     ],
-    "PostToolUse": [
+    "Stop": [
       {
-        "matcher": "Bash|Edit|Write|MultiEdit",
         "hooks": [
           {
             "type": "command",
-            "command": "agent-hook --agent claude post-tool",
-            "timeout": 5
+            "command": "agent-hook --agent claude stop-check",
+            "timeout": 60,
+            "statusMessage": "Checking changed files..."
           }
         ]
       }
     ]
+  },
+  "statusLine": {
+    "type": "command",
+    "command": "agent-hook statusline"
   }
 }

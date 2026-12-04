@@ -462,6 +462,42 @@ fn detect_secret_in_text(text: &str) -> Option<String> {
     None
 }
 
+pub fn record_pre_tool_audit(event: &HookEvent, decision: &Decision, rules: &UserRules) {
+    let Some(log_path) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let expanded = expand_tilde(log_path);
+    if let Some(parent) = expanded.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let (decision_label, detail) = match decision {
+        Decision::Allow => ("allow", None),
+        Decision::Deny(r) => ("deny", Some(r.as_str())),
+        Decision::Ask(r) => ("ask", Some(r.as_str())),
+        Decision::Rewrite(c) => ("rewrite", Some(c.as_str())),
+    };
+
+    let line = serde_json::json!({
+        "ts": ts,
+        "agent": event.agent.as_str(),
+        "session": event.session_id,
+        "event": event.event_name,
+        "tool": event.tool_name,
+        "decision": decision_label,
+        "detail": detail,
+        "cmd": event.command,
+        "path": event.file_path,
+    });
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(expanded) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
 /// Fast, non-blocking append-only JSONL audit log for PostToolUse (only writes if configured).
 pub fn record_post_tool(event: &HookEvent, rules: &UserRules) {
     let Some(log_path) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) else {
