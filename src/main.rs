@@ -5,12 +5,14 @@ mod self_match;
 mod session;
 mod shell;
 mod sqlite_backup;
+mod statusline;
 
 use adapter::{Agent, emit_post_tool, emit_pre_tool, normalize_event, read_stdin_json};
 use gate::{GateConfig, run_gate};
 use safety::{UserRules, evaluate_pre_tool, record_post_tool};
 use session::run_session_start;
 use sqlite_backup::{BackupConfig, run_sqlite_backup};
+use statusline::run_statusline;
 use std::path::PathBuf;
 use std::process;
 
@@ -22,6 +24,7 @@ fn print_usage() {
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] post-tool\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] [--worker] session-start\n\
+           agent-hook statusline\n\
            agent-hook gate [--max-psi 40] [--slots 2] [--timeout 120] [--strict] -- <cmd...>\n\
            agent-hook sqlite-backup [--level 3] [--cache-kb 32768] [--threads 1] <src.db> <dest.db.zst>\n"
     );
@@ -106,6 +109,7 @@ fn main() {
             let rules = UserRules::load(config_path.as_deref());
             run_session_start(event.agent, &event, &rules, local_worker, None)
         }
+        "statusline" => run_statusline(),
         "gate" => handle_gate(rest),
         "sqlite-backup" => handle_sqlite_backup(rest),
         other => {

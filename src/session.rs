@@ -131,7 +131,7 @@ pub fn run_session_start(
 
 /// Pure filesystem git inspection (zero subprocess forks).
 /// Handles both normal `.git/` directories and linked git worktree `.git` pointer files.
-fn inspect_git_fast(start: &Path) -> (PathBuf, String, u64) {
+pub(crate) fn inspect_git_fast(start: &Path) -> (PathBuf, String, u64) {
     let mut dir = start.to_path_buf();
     loop {
         let dot_git = dir.join(".git");
