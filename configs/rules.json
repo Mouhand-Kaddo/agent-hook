@@ -6,6 +6,14 @@
   ],
   "allow_command_substrings": [],
   "audit_log": "~/.cache/agent-hook/audit.jsonl",
+  "audit_log_commands": false,
+  "ask_fallback": "deny",
+  "trusted_roots": [
+    "~/Projects",
+    "~/work_projects",
+    "~/.t3/worktrees",
+    "~/.t3/scratch"
+  ],
   "session_start_command": "",
   "session_cache_ttl_secs": 120
 }

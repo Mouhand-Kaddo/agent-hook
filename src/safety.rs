@@ -1,39 +1,87 @@
 use crate::adapter::{Decision, HookEvent, ToolKind};
 use crate::self_match::{SelfMatchOutcome, rewrite_self_match};
-use crate::shell::{extract_nested_shell, parse_pipelines, unwrap_command};
+use crate::session::append_private_file;
+use crate::shell::{
+    expand_env_split_args, extract_nested_shell, is_cmd_subst_token, parse_pipelines,
+    parse_pipelines_checked, unwrap_command,
+};
 use serde::Deserialize;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct UserRules {
-    /// Additional literal substrings that always block shell commands (case-sensitive).
     pub blocked_command_substrings: Vec<String>,
-    /// Additional path suffixes or filenames to protect from writes (e.g. "secrets.yaml").
     pub protected_paths: Vec<String>,
-    /// Substrings that bypass built-in command checks (use sparingly).
     pub allow_command_substrings: Vec<String>,
-    /// Optional JSONL audit log file path for PostToolUse events.
     pub audit_log: Option<String>,
-    /// Optional extra command to run on SessionStart cache miss.
+    pub audit_log_commands: bool,
+    pub ask_fallback: Option<String>,
+    pub trusted_roots: Vec<String>,
     pub session_start_command: Option<String>,
-    /// SessionStart cache TTL in seconds (default 120).
     pub session_cache_ttl_secs: Option<u64>,
 }
 
 impl UserRules {
-    pub fn load(explicit_path: Option<&Path>) -> Self {
-        let path = explicit_path.map(PathBuf::from).or_else(default_config_path);
-        let Some(p) = path else {
-            return Self::default();
+    pub fn load(explicit_path: Option<&Path>) -> Result<Self, String> {
+        if let Some(p) = explicit_path {
+            let raw = fs::read_to_string(p)
+                .map_err(|e| format!("failed to read config '{}': {e}", p.display()))?;
+            return serde_json::from_str(&raw)
+                .map_err(|e| format!("invalid JSON in config '{}': {e}", p.display()));
+        }
+        let Some(p) = default_config_path() else {
+            return Ok(Self::default());
         };
-        let Ok(raw) = fs::read_to_string(p) else {
-            return Self::default();
+        if !p.exists() {
+            return Ok(Self::default());
+        }
+        match fs::read_to_string(&p) {
+            Ok(raw) => match serde_json::from_str(&raw) {
+                Ok(parsed) => Ok(parsed),
+                Err(e) => {
+                    eprintln!(
+                        "agent-hook: warning: invalid JSON in '{}': {e}; using defaults",
+                        p.display()
+                    );
+                    Ok(Self::default())
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "agent-hook: warning: failed to read '{}': {e}; using defaults",
+                    p.display()
+                );
+                Ok(Self::default())
+            }
+        }
+    }
+
+    pub fn ask_allows_non_interactive(&self) -> bool {
+        self.ask_fallback
+            .as_deref()
+            .map(|s| s.eq_ignore_ascii_case("allow"))
+            .unwrap_or(false)
+    }
+
+    pub fn is_trusted_repo(&self, repo_root: &Path) -> bool {
+        let Ok(repo_canon) = fs::canonicalize(repo_root) else {
+            return false;
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        for root in &self.trusted_roots {
+            if root.is_empty() {
+                continue;
+            }
+            let expanded = expand_tilde(root);
+            if let Ok(root_canon) = fs::canonicalize(&expanded)
+                && repo_canon.starts_with(&root_canon)
+            {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -53,12 +101,13 @@ pub fn default_config_path() -> Option<PathBuf> {
 }
 
 pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
+    let cwd = event.cwd.as_deref().map(Path::new);
     match event.tool_kind {
         ToolKind::Shell => {
             let Some(cmd) = event.command.as_deref() else {
                 return Decision::Allow;
             };
-            let decision = evaluate_shell(cmd, rules, 0);
+            let decision = evaluate_shell(cmd, cwd, rules, 0);
             if decision != Decision::Allow {
                 return decision;
             }
@@ -69,10 +118,10 @@ pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
             }
         }
         ToolKind::FileWrite => {
-            if let Some(path) = event.file_path.as_deref()
-                && let Some(reason) = check_protected_path(path, rules)
-            {
-                return Decision::Deny(reason);
+            for path in &event.file_paths {
+                if let Some(reason) = check_protected_path(path, cwd, rules) {
+                    return Decision::Deny(reason);
+                }
             }
             if let Some(content) = event.content.as_deref()
                 && let Some(reason) = detect_secret_in_text(content)
@@ -82,12 +131,10 @@ pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
             Decision::Allow
         }
         ToolKind::FileRead => {
-            if let Some(path) = event.file_path.as_deref()
-                && is_hard_secret_file(path)
-            {
-                return Decision::Deny(format!(
-                    "Reading private key or credential file is blocked: {path}"
-                ));
+            for path in &event.file_paths {
+                if let Some(reason) = check_protected_path(path, cwd, rules) {
+                    return Decision::Deny(reason);
+                }
             }
             Decision::Allow
         }
@@ -95,9 +142,27 @@ pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
     }
 }
 
-fn evaluate_shell(cmd: &str, rules: &UserRules, depth: u8) -> Decision {
+fn resolve_effective_tokens(
+    tokens: &[String],
+    depth: u8,
+) -> Result<Option<(String, Vec<String>)>, ()> {
     if depth > 4 {
-        return Decision::Allow;
+        return Err(());
+    }
+    let Some((exe, args)) = unwrap_command(tokens) else {
+        return Ok(None);
+    };
+    if exe == "env"
+        && let Some(expanded) = expand_env_split_args(args)
+    {
+        return resolve_effective_tokens(&expanded, depth + 1);
+    }
+    Ok(Some((exe.to_string(), args.to_vec())))
+}
+
+fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -> Decision {
+    if depth > 4 {
+        return Decision::Deny("Shell command nesting exceeded maximum inspection depth".into());
     }
 
     for allow in &rules.allow_command_substrings {
@@ -106,7 +171,6 @@ fn evaluate_shell(cmd: &str, rules: &UserRules, depth: u8) -> Decision {
         }
     }
 
-    // Check raw fork bomb before tokenizing
     let compact: String = cmd.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     if compact.contains(":(){:|:&};:") || compact.contains(":(){:|:&};") {
         return Decision::Deny("Fork bomb pattern detected".into());
@@ -118,16 +182,29 @@ fn evaluate_shell(cmd: &str, rules: &UserRules, depth: u8) -> Decision {
         }
     }
 
-    let pipelines = parse_pipelines(cmd);
-    for pipeline in &pipelines {
-        // Check curl/wget piped directly to a shell or interpreter
+    let mut pending_ask: Option<Decision> = None;
+    let parsed = parse_pipelines_checked(cmd, depth);
+    if parsed.depth_exceeded {
+        return Decision::Deny("Shell command nesting exceeded maximum inspection depth".into());
+    }
+    for pipeline in &parsed.pipelines {
         if pipeline.cmds.len() >= 2 {
             for pair in pipeline.cmds.windows(2) {
-                let left_exe = unwrap_command(&pair[0].tokens).map(|(e, _)| e);
-                let right_exe = unwrap_command(&pair[1].tokens).map(|(e, _)| e);
-                if matches!(left_exe, Some("curl" | "wget"))
+                let Ok(left_res) = resolve_effective_tokens(&pair[0].tokens, depth) else {
+                    return Decision::Deny(
+                        "Shell command nesting exceeded maximum inspection depth".into(),
+                    );
+                };
+                let Ok(right_res) = resolve_effective_tokens(&pair[1].tokens, depth) else {
+                    return Decision::Deny(
+                        "Shell command nesting exceeded maximum inspection depth".into(),
+                    );
+                };
+                let left_exe = left_res.map(|(e, _)| e);
+                let right_exe = right_res.map(|(e, _)| e);
+                if matches!(left_exe.as_deref(), Some("curl" | "wget"))
                     && matches!(
-                        right_exe,
+                        right_exe.as_deref(),
                         Some("sh" | "bash" | "zsh" | "dash" | "python" | "python3" | "perl")
                     )
                 {
@@ -140,12 +217,16 @@ fn evaluate_shell(cmd: &str, rules: &UserRules, depth: u8) -> Decision {
         }
 
         for simple in &pipeline.cmds {
-            // Check dangerous output redirections
             for redir in &simple.redirects {
                 if is_block_device(redir) {
                     return Decision::Deny(format!("Raw write to block device blocked: > {redir}"));
                 }
-                if let Some(reason) = check_protected_path(redir, rules) {
+                if let Some(reason) = check_protected_path(redir, cwd, rules) {
+                    return Decision::Deny(reason);
+                }
+            }
+            for read_redir in &simple.read_redirects {
+                if let Some(reason) = check_protected_path(read_redir, cwd, rules) {
                     return Decision::Deny(reason);
                 }
             }
@@ -154,24 +235,74 @@ fn evaluate_shell(cmd: &str, rules: &UserRules, depth: u8) -> Decision {
                 continue;
             };
 
-            // Recursively inspect `sh -c "..."`, `bash -lc "..."`, `eval "..."`
+            if exe == "env"
+                && let Some(expanded) = expand_env_split_args(args)
+            {
+                let (eff_exe, eff_args) = match resolve_effective_tokens(&expanded, depth + 1) {
+                    Ok(Some(pair)) => pair,
+                    Ok(None) => continue,
+                    Err(()) => {
+                        return Decision::Deny(
+                            "Shell command nesting exceeded maximum inspection depth".into(),
+                        );
+                    }
+                };
+                if let Some(inner) = extract_nested_shell(&eff_exe, &eff_args) {
+                    match evaluate_shell(&inner, cwd, rules, depth + 1) {
+                        d @ Decision::Deny(_) => return d,
+                        d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
+                        _ => {}
+                    }
+                }
+                if let Some(decision) = check_single_command(&eff_exe, &eff_args, cwd, rules) {
+                    match decision {
+                        d @ Decision::Deny(_) => return d,
+                        d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
             if let Some(inner) = extract_nested_shell(exe, args) {
-                let inner_decision = evaluate_shell(inner, rules, depth + 1);
-                if inner_decision != Decision::Allow {
-                    return inner_decision;
+                match evaluate_shell(&inner, cwd, rules, depth + 1) {
+                    d @ Decision::Deny(_) => return d,
+                    d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
+                    _ => {}
                 }
             }
 
-            if let Some(decision) = check_single_command(exe, args) {
-                return decision;
+            if let Some(decision) = check_single_command(exe, args, cwd, rules) {
+                match decision {
+                    d @ Decision::Deny(_) => return d,
+                    d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
+                    _ => {}
+                }
             }
         }
     }
 
-    Decision::Allow
+    pending_ask.unwrap_or(Decision::Allow)
 }
 
-fn check_single_command(exe: &str, args: &[String]) -> Option<Decision> {
+fn check_single_command(
+    exe: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    rules: &UserRules,
+) -> Option<Decision> {
+    if matches!(
+        exe,
+        "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "tee" | "cp"
+    ) {
+        for a in args {
+            if !a.starts_with('-')
+                && let Some(reason) = check_protected_path(a, cwd, rules)
+            {
+                return Some(Decision::Deny(reason));
+            }
+        }
+    }
     if exe == "rm" {
         return check_rm(args);
     }
@@ -192,9 +323,11 @@ fn check_single_command(exe: &str, args: &[String]) -> Option<Decision> {
         }
     }
     if matches!(exe, "chmod" | "chown") {
-        let recursive = args
-            .iter()
-            .any(|a| a == "-R" || a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R')));
+        let recursive = args.iter().any(|a| {
+            a == "-R"
+                || a == "--recursive"
+                || (a.starts_with('-') && !a.starts_with("--") && a.contains('R'))
+        });
         let targets_root = args.iter().any(|a| a == "/" || a == "/*");
         if recursive && targets_root {
             return Some(Decision::Deny(format!(
@@ -205,22 +338,40 @@ fn check_single_command(exe: &str, args: &[String]) -> Option<Decision> {
     if exe == "git" {
         return check_git(args);
     }
-    if exe == "docker" && args.len() >= 3 && args[0] == "system" && args[1] == "prune" {
-        let all = args[2..].iter().any(|a| a == "-a" || a == "--all");
-        if all {
-            return Some(Decision::Deny("docker system prune -a is blocked".into()));
+    if exe == "docker" {
+        let mut non_flag = args
+            .iter()
+            .filter(|a| !a.starts_with('-') && !is_cmd_subst_token(a));
+        if non_flag.next().map(String::as_str) == Some("system")
+            && non_flag.next().map(String::as_str) == Some("prune")
+        {
+            let all = args.iter().any(|a| {
+                a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+            });
+            if all {
+                return Some(Decision::Deny("docker system prune -a is blocked".into()));
+            }
         }
     }
-    if exe == "terraform" && args.first().map(String::as_str) == Some("destroy") {
-        return Some(Decision::Deny("terraform destroy is blocked".into()));
+    if exe == "terraform" {
+        let sub = args
+            .iter()
+            .find(|a| !a.starts_with('-') && !is_cmd_subst_token(a))
+            .map(String::as_str);
+        if sub == Some("destroy") {
+            return Some(Decision::Deny("terraform destroy is blocked".into()));
+        }
     }
-    if matches!(exe, "npm" | "pnpm" | "yarn" | "cargo")
-        && args.first().map(String::as_str) == Some("publish")
-        && !args.iter().any(|a| a == "--dry-run")
-    {
-        return Some(Decision::Ask(format!(
-            "Package publish requires explicit confirmation: {exe} publish"
-        )));
+    if matches!(exe, "npm" | "pnpm" | "yarn" | "cargo") {
+        let sub = args
+            .iter()
+            .find(|a| !a.starts_with('-') && !is_cmd_subst_token(a))
+            .map(String::as_str);
+        if sub == Some("publish") && !args.iter().any(|a| a == "--dry-run") {
+            return Some(Decision::Ask(format!(
+                "Package publish requires explicit confirmation: {exe} publish"
+            )));
+        }
     }
     if matches!(exe, "psql" | "mysql" | "sqlite3" | "mariadb") {
         let joined = args.join(" ").to_ascii_uppercase();
@@ -304,13 +455,12 @@ fn check_rm(args: &[String]) -> Option<Decision> {
 }
 
 fn check_git(args: &[String]) -> Option<Decision> {
-    // Skip global git flags like -C <dir>, -c k=v, --git-dir=...
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
             i += 2;
-        } else if a.starts_with('-') {
+        } else if a.starts_with('-') || is_cmd_subst_token(a) {
             i += 1;
         } else {
             break;
@@ -321,17 +471,28 @@ fn check_git(args: &[String]) -> Option<Decision> {
 
     match sub {
         "push" => {
-            let has_force = rest
-                .iter()
-                .any(|a| a == "-f" || a == "--force" || a.starts_with("+"));
-            let has_lease = rest.iter().any(|a| a.starts_with("--force-with-lease"));
-            if has_force && !has_lease {
+            let has_force = rest.iter().any(|a| {
+                a == "--force"
+                    || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
+                    || a.starts_with('+')
+            });
+            if has_force {
                 let targets_protected = rest.iter().any(|a| {
+                    let s = a.trim_start_matches('+');
                     matches!(
-                        a.trim_start_matches('+'),
-                        "main" | "master" | "HEAD:main" | "HEAD:master"
-                    ) || a.ends_with(":main")
-                        || a.ends_with(":master")
+                        s,
+                        "main"
+                            | "master"
+                            | "refs/heads/main"
+                            | "refs/heads/master"
+                            | "HEAD:main"
+                            | "HEAD:master"
+                            | "HEAD:refs/heads/main"
+                            | "HEAD:refs/heads/master"
+                    ) || s.ends_with(":main")
+                        || s.ends_with(":master")
+                        || s.ends_with(":refs/heads/main")
+                        || s.ends_with(":refs/heads/master")
                 });
                 if targets_protected {
                     return Some(Decision::Deny(
@@ -377,13 +538,67 @@ fn is_block_device(path: &str) -> bool {
         || path.starts_with("/dev/mmcblk")
 }
 
-fn check_protected_path(path: &str, rules: &UserRules) -> Option<String> {
+fn check_protected_path(path: &str, cwd: Option<&Path>, rules: &UserRules) -> Option<String> {
+    if let Some(reason) = check_single_path_spelling(path, rules) {
+        return Some(reason);
+    }
+
+    let resolved = resolve_filesystem_target(path, cwd);
+    if let Some(ref target) = resolved {
+        let target_str = target.to_string_lossy();
+        if target_str != path
+            && let Some(reason) = check_single_path_spelling(&target_str, rules)
+        {
+            return Some(format!("{reason} (via {path})"));
+        }
+    }
+    None
+}
+
+fn resolve_filesystem_target(path: &str, cwd: Option<&Path>) -> Option<PathBuf> {
+    let expanded = expand_tilde(path);
+    let mut candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(base) = cwd {
+        base.join(expanded)
+    } else {
+        expanded
+    };
+
+    for _ in 0..16 {
+        if let Ok(canon) = fs::canonicalize(&candidate) {
+            return Some(canon);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.file_type().is_symlink()
+            && let Ok(link_target) = fs::read_link(&candidate)
+        {
+            candidate = if link_target.is_absolute() {
+                link_target
+            } else {
+                candidate
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(link_target)
+            };
+            continue;
+        }
+        if let (Some(parent), Some(fname)) = (candidate.parent(), candidate.file_name())
+            && let Ok(canon_parent) = fs::canonicalize(parent)
+        {
+            return Some(canon_parent.join(fname));
+        }
+        return Some(candidate);
+    }
+    Some(candidate)
+}
+
+fn check_single_path_spelling(path: &str, rules: &UserRules) -> Option<String> {
     let fname = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(path);
 
-    // Allow safe env templates
     if matches!(
         fname,
         ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
@@ -392,43 +607,60 @@ fn check_protected_path(path: &str, rules: &UserRules) -> Option<String> {
     }
 
     if fname == ".env" || fname.starts_with(".env.") {
-        return Some(format!("Modifying .env file is blocked: {path}"));
+        return Some(format!("Accessing .env file is blocked: {path}"));
     }
 
     if is_hard_secret_file(path) {
-        return Some(format!("Modifying sensitive credential/key file is blocked: {path}"));
+        return Some(format!(
+            "Accessing sensitive credential/key file is blocked: {path}"
+        ));
     }
 
+    let norm_path = path.replace('\\', "/");
     for custom in &rules.protected_paths {
-        if !custom.is_empty() && (path.ends_with(custom.as_str()) || fname == custom.as_str()) {
-            return Some(format!("Protected path matched custom rule ({custom}): {path}"));
+        if custom.is_empty() {
+            continue;
+        }
+        let expanded_custom = expand_tilde(custom).to_string_lossy().replace('\\', "/");
+        let suffix_match = norm_path == expanded_custom
+            || norm_path.ends_with(&format!("/{expanded_custom}"))
+            || fname == custom.as_str();
+        if suffix_match {
+            return Some(format!(
+                "Protected path matched custom rule ({custom}): {path}"
+            ));
         }
     }
     None
 }
 
 fn is_hard_secret_file(path: &str) -> bool {
-    let fname = Path::new(path)
+    let norm = path.replace('\\', "/");
+    let fname = Path::new(&norm)
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or(path);
-    matches!(fname, "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa")
-        || path.ends_with("/.aws/credentials")
-        || path.ends_with("/.netrc")
+        .unwrap_or(&norm);
+    matches!(
+        fname,
+        "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | ".netrc"
+    ) || norm == ".aws/credentials"
+        || norm.ends_with("/.aws/credentials")
         || fname.ends_with(".pem")
         || fname.ends_with(".p12")
 }
 
 fn detect_secret_in_text(text: &str) -> Option<String> {
-    if text.contains("-----BEGIN RSA PRIVATE KEY-----")
-        || text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-        || text.contains("-----BEGIN EC PRIVATE KEY-----")
-        || text.contains("-----BEGIN PRIVATE KEY-----")
-    {
+    const PEM_HEADERS: &[&str] = &[
+        concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "EC PRIVATE KEY-----"),
+        concat!("-----BEGIN ", "PRIVATE KEY-----"),
+    ];
+    if PEM_HEADERS.iter().any(|h| text.contains(h)) {
         return Some("Refusing to write private key material into file".into());
     }
-    // Check AWS Access Key ID: AKIA + 16 uppercase alphanumerics
-    if let Some(idx) = text.find("AKIA") {
+
+    for (idx, _) in text.match_indices("AKIA") {
         let tail = &text[idx + 4..];
         if tail.len() >= 16
             && tail
@@ -440,7 +672,7 @@ fn detect_secret_in_text(text: &str) -> Option<String> {
             return Some("Refusing to write AWS Access Key ID (AKIA...) into file".into());
         }
     }
-    // High-signal API token prefixes
+
     for (prefix, label, min_len) in [
         ("sk-ant-", "Anthropic API key", 24),
         ("sk-proj-", "OpenAI project API key", 24),
@@ -448,7 +680,7 @@ fn detect_secret_in_text(text: &str) -> Option<String> {
         ("github_pat_", "GitHub fine-grained PAT", 30),
         ("xoxb-", "Slack bot token", 24),
     ] {
-        if let Some(idx) = text.find(prefix) {
+        for (idx, _) in text.match_indices(prefix) {
             let tail = &text[idx + prefix.len()..];
             let tok_len = tail
                 .bytes()
@@ -462,14 +694,64 @@ fn detect_secret_in_text(text: &str) -> Option<String> {
     None
 }
 
+fn redacted_command_name(cmd: Option<&str>) -> Option<String> {
+    let raw = cmd?;
+    let pipelines = parse_pipelines(raw);
+    for p in &pipelines {
+        for c in &p.cmds {
+            if let Some((exe, _)) = unwrap_command(&c.tokens) {
+                return Some(exe.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn append_audit_line(log_path: &str, line: serde_json::Value) {
+    let expanded = expand_tilde(log_path);
+    let encoded = line.to_string();
+    let _ = append_private_file(&expanded, &[encoded.as_str()]);
+}
+
+fn redacted_decision_detail(reason: &str) -> &'static str {
+    if reason.contains(".env")
+        || reason.contains("credential/key")
+        || reason.contains("Protected path")
+        || reason.contains("protected file")
+    {
+        "protected_path"
+    } else if reason.contains("private key")
+        || reason.contains("API key")
+        || reason.contains("Access Key")
+        || reason.contains("token")
+    {
+        "secret_in_content"
+    } else if reason.contains("Custom") || reason.contains("custom") {
+        "custom_rule"
+    } else if reason.contains("pkill -f") {
+        "self_match_unrewritable"
+    } else if reason.contains("git ") || reason.contains("Force-push") {
+        "git_safety"
+    } else if reason.contains("recursive rm") {
+        "destructive_rm"
+    } else if reason.contains("block device") || reason.to_ascii_lowercase().contains("formatting")
+    {
+        "destructive_disk"
+    } else if reason.contains("Piping remote download") {
+        "remote_shell_pipe"
+    } else if reason.contains("nesting exceeded") {
+        "nesting_depth_exceeded"
+    } else if reason.contains("publish") {
+        "package_publish"
+    } else {
+        "policy_triggered"
+    }
+}
+
 pub fn record_pre_tool_audit(event: &HookEvent, decision: &Decision, rules: &UserRules) {
     let Some(log_path) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) else {
         return;
     };
-    let expanded = expand_tilde(log_path);
-    if let Some(parent) = expanded.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -477,54 +759,81 @@ pub fn record_pre_tool_audit(event: &HookEvent, decision: &Decision, rules: &Use
 
     let (decision_label, detail) = match decision {
         Decision::Allow => ("allow", None),
-        Decision::Deny(r) => ("deny", Some(r.as_str())),
-        Decision::Ask(r) => ("ask", Some(r.as_str())),
-        Decision::Rewrite(c) => ("rewrite", Some(c.as_str())),
+        Decision::Deny(r) => (
+            "deny",
+            Some(if rules.audit_log_commands {
+                r.as_str()
+            } else {
+                redacted_decision_detail(r)
+            }),
+        ),
+        Decision::Ask(r) => (
+            "ask",
+            Some(if rules.audit_log_commands {
+                r.as_str()
+            } else {
+                redacted_decision_detail(r)
+            }),
+        ),
+        Decision::Rewrite(_) => ("rewrite", Some("self-match pattern bracketed")),
     };
 
-    let line = serde_json::json!({
-        "ts": ts,
-        "agent": event.agent.as_str(),
-        "session": event.session_id,
-        "event": event.event_name,
-        "tool": event.tool_name,
-        "decision": decision_label,
-        "detail": detail,
-        "cmd": event.command,
-        "path": event.file_path,
-    });
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(expanded) {
-        let _ = writeln!(f, "{line}");
-    }
+    let cmd_field = if rules.audit_log_commands {
+        event.command.clone()
+    } else {
+        redacted_command_name(event.command.as_deref())
+    };
+
+    append_audit_line(
+        log_path,
+        serde_json::json!({
+            "ts": ts,
+            "agent": event.agent.as_str(),
+            "session": event.session_id,
+            "event": event.event_name,
+            "tool": event.tool_name,
+            "decision": decision_label,
+            "detail": detail,
+            "cmd": cmd_field,
+            "path": event.file_path,
+        }),
+    );
 }
 
-/// Fast, non-blocking append-only JSONL audit log for PostToolUse (only writes if configured).
 pub fn record_post_tool(event: &HookEvent, rules: &UserRules) {
     let Some(log_path) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) else {
         return;
     };
-    let expanded = expand_tilde(log_path);
-    if let Some(parent) = expanded.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let line = serde_json::json!({
-        "ts": ts,
-        "agent": event.agent.as_str(),
-        "session": event.session_id,
-        "event": event.event_name,
-        "tool": event.tool_name,
-        "cmd": event.command,
-        "path": event.file_path,
-        "err": event.error,
-    });
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(expanded) {
-        let _ = writeln!(f, "{line}");
-    }
+    let cmd_field = if rules.audit_log_commands {
+        event.command.clone()
+    } else {
+        redacted_command_name(event.command.as_deref())
+    };
+
+    let err_field = if rules.audit_log_commands {
+        event.error.clone()
+    } else {
+        event.error.as_ref().map(|_| "error".to_string())
+    };
+
+    append_audit_line(
+        log_path,
+        serde_json::json!({
+            "ts": ts,
+            "agent": event.agent.as_str(),
+            "session": event.session_id,
+            "event": event.event_name,
+            "tool": event.tool_name,
+            "cmd": cmd_field,
+            "path": event.file_path,
+            "err": err_field,
+        }),
+    );
 }
 
 pub fn expand_tilde(path: &str) -> PathBuf {

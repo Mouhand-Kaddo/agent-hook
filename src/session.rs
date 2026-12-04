@@ -1,10 +1,17 @@
 use crate::adapter::{Agent, HookEvent, emit_session_start};
 use crate::safety::UserRules;
+use crate::shell::fnv1a_hex;
 use serde::{Deserialize, Serialize};
-use std::fs;
+use std::fs::{self, DirBuilder, OpenOptions, Permissions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SessionCacheEntry {
@@ -20,7 +27,6 @@ pub fn run_session_start(
     worker_mode: bool,
     cache_dir_override: Option<&Path>,
 ) -> i32 {
-    // Skip non-essential session-start hints in headless worker/subagent lanes
     if worker_mode
         || std::env::var("AGENT_HOOK_WORKER")
             .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -39,16 +45,25 @@ pub fn run_session_start(
     let ttl = rules.session_cache_ttl_secs.unwrap_or(120);
     let now = unix_now();
     let (repo_root, head_ref, index_mtime) = inspect_git_fast(&cwd);
-    let fingerprint = format!("{head_ref}|{index_mtime}");
+    let cmd_hash = fnv1a_hex(
+        rules
+            .session_start_command
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    let fingerprint = format!("{head_ref}|{index_mtime}|{cmd_hash}");
 
     let cache_dir = cache_dir_override
         .map(PathBuf::from)
         .unwrap_or_else(default_cache_dir);
+    let cache_trusted = ensure_private_dir(&cache_dir);
     let key = fnv1a_hex(repo_root.to_string_lossy().as_bytes());
     let cache_file = cache_dir.join(format!("session-{key}.json"));
 
-    // Fast path: cache hit
-    if let Ok(raw) = fs::read_to_string(&cache_file)
+    if cache_trusted
+        && is_private_owned_file(&cache_file)
+        && let Ok(raw) = fs::read_to_string(&cache_file)
         && let Ok(entry) = serde_json::from_str::<SessionCacheEntry>(&raw)
         && entry.fingerprint == fingerprint
         && now.saturating_sub(entry.created_at) <= ttl
@@ -56,16 +71,15 @@ pub fn run_session_start(
         return emit_session_start(agent, Some(&entry.summary));
     }
 
-    // Cache miss: build compact summary
     let mut parts = Vec::new();
-    if let Some(branch) = head_ref.strip_prefix("ref: refs/heads/") {
+    if let Some(branch) = head_ref.strip_prefix("ref: refs/heads/")
+        && !branch.is_empty()
+    {
         parts.push(format!("branch={branch}"));
-    } else if !head_ref.is_empty() && head_ref != "none" {
-        let short = &head_ref[..head_ref.len().min(10)];
+    } else if let Some(short) = abbreviate_oid(&head_ref, 10) {
         parts.push(format!("head={short}"));
     }
 
-    // Detect project stack purely via fs::metadata (microseconds, no subprocesses)
     let mut markers = Vec::new();
     for (file, label) in [
         ("Cargo.toml", "rust"),
@@ -82,7 +96,6 @@ pub fn run_session_start(
         parts.push(format!("stack={}", markers.join(",")));
     }
 
-    // Optional user-configured extra check (e.g., short status probe), cached under TTL
     if let Some(cmd) = rules
         .session_start_command
         .as_deref()
@@ -106,18 +119,14 @@ pub fn run_session_start(
         format!("[workspace] {}", parts.join(" | "))
     };
 
-    // Write cache atomically (.tmp -> rename)
-    if fs::create_dir_all(&cache_dir).is_ok() {
+    if cache_trusted {
         let entry = SessionCacheEntry {
             created_at: now,
             fingerprint,
             summary: summary.clone(),
         };
         if let Ok(encoded) = serde_json::to_string(&entry) {
-            let tmp = cache_dir.join(format!("session-{key}.{}.tmp", std::process::id()));
-            if fs::write(&tmp, encoded).is_ok() {
-                let _ = fs::rename(&tmp, &cache_file);
-            }
+            let _ = write_private_file_atomic(&cache_dir, &cache_file, encoded.as_bytes());
         }
     }
 
@@ -129,8 +138,14 @@ pub fn run_session_start(
     emit_session_start(agent, msg)
 }
 
-/// Pure filesystem git inspection (zero subprocess forks).
-/// Handles both normal `.git/` directories and linked git worktree `.git` pointer files.
+pub(crate) fn abbreviate_oid(head_ref: &str, max_len: usize) -> Option<&str> {
+    let trimmed = head_ref.trim();
+    if trimmed.len() < 7 || trimmed.len() > 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(&trimmed[..trimmed.len().min(max_len)])
+}
+
 pub(crate) fn inspect_git_fast(start: &Path) -> (PathBuf, String, u64) {
     let mut dir = start.to_path_buf();
     loop {
@@ -169,6 +184,99 @@ fn resolve_git_dir(dot_git: &Path) -> Option<PathBuf> {
     }
 }
 
+pub fn ensure_private_dir(dir: &Path) -> bool {
+    if fs::symlink_metadata(dir).is_err()
+        && let Err(e) = DirBuilder::new().recursive(true).mode(0o700).create(dir)
+        && e.kind() != std::io::ErrorKind::AlreadyExists
+    {
+        return false;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && meta.uid() == euid
+        && (meta.mode() & 0o022) == 0
+}
+
+pub fn is_private_owned_file(path: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+        && meta.uid() == euid
+        && (meta.mode() & 0o022) == 0
+}
+
+pub fn write_private_file_atomic(dir: &Path, target: &Path, content: &[u8]) -> bool {
+    if !ensure_private_dir(dir) {
+        return false;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = dir.join(format!(".tmp-{}-{seq}-{nanos}", std::process::id()));
+    let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)
+    else {
+        return false;
+    };
+    let ok = f.write_all(content).is_ok()
+        && f.set_permissions(Permissions::from_mode(0o600)).is_ok()
+        && fs::rename(&tmp, target).is_ok();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
+}
+
+pub fn append_private_file(path: &Path, lines: &[&str]) -> bool {
+    let Some(parent) = path.parent() else {
+        return false;
+    };
+    if !parent.as_os_str().is_empty() && !ensure_private_dir(parent) {
+        return false;
+    }
+    let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    let euid = unsafe { libc::geteuid() };
+    if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o022) != 0 {
+        return false;
+    }
+    let _ = f.set_permissions(Permissions::from_mode(0o600));
+    let mut buf = String::new();
+    for line in lines {
+        buf.push_str(line);
+        buf.push('\n');
+    }
+    let locked = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } == 0;
+    let res = f.write_all(buf.as_bytes()).is_ok();
+    if locked {
+        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
+    }
+    res
+}
+
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
         && !xdg.is_empty()
@@ -178,7 +286,8 @@ pub fn default_cache_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME") {
         return PathBuf::from(home).join(".cache").join("agent-hook");
     }
-    std::env::temp_dir().join("agent-hook-cache")
+    let uid = unsafe { libc::geteuid() };
+    std::env::temp_dir().join(format!("agent-hook-cache-{uid}"))
 }
 
 fn unix_now() -> u64 {
@@ -186,13 +295,4 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
-}
-
-fn fnv1a_hex(bytes: &[u8]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    format!("{h:016x}")
 }

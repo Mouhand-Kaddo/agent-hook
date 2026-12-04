@@ -49,6 +49,7 @@ pub struct HookEvent {
     pub tool_kind: ToolKind,
     pub command: Option<String>,
     pub file_path: Option<String>,
+    pub file_paths: Vec<String>,
     pub content: Option<String>,
     pub cwd: Option<String>,
     pub session_id: Option<String>,
@@ -72,11 +73,45 @@ pub fn read_stdin_json() -> Value {
     serde_json::from_str(&buf).unwrap_or_else(|_| Value::Object(Map::new()))
 }
 
+pub fn read_stdin_json_strict() -> Result<Value, String> {
+    let mut buf = String::with_capacity(4096);
+    if let Err(e) = io::stdin().read_to_string(&mut buf) {
+        return Err(format!("Failed to read hook input: {e}"));
+    }
+    if buf.trim().is_empty() {
+        return Ok(Value::Object(Map::new()));
+    }
+    match serde_json::from_str::<Value>(&buf) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err("Malformed hook payload: expected JSON object".into()),
+        Err(e) => Err(format!("Malformed hook JSON payload: {e}")),
+    }
+}
+
+fn resolve_tool_cwd(base: Option<String>, tool_dir: Option<&str>) -> Option<String> {
+    let Some(td) = tool_dir.filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    let p = std::path::Path::new(td);
+    if p.is_absolute() {
+        return Some(td.to_string());
+    }
+    if let Some(b) = base {
+        Some(
+            std::path::Path::new(&b)
+                .join(p)
+                .to_string_lossy()
+                .into_owned(),
+        )
+    } else {
+        Some(td.to_string())
+    }
+}
+
 pub fn detect_agent(explicit: Option<Agent>, payload: &Value) -> Agent {
     if let Some(a) = explicit {
         return a;
     }
-    // Antigravity uses camelCase protojson: toolCall, hookEventName, conversationId, workspacePaths
     if payload.get("toolCall").is_some()
         || payload.get("hookEventName").is_some()
         || payload.get("conversationId").is_some()
@@ -136,17 +171,20 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
+    let file_paths = file_path.iter().cloned().collect();
+
     let content = args
         .and_then(|a| {
             a.get("Content")
                 .or_else(|| a.get("Replacement"))
+                .or_else(|| a.get("ReplacementContent"))
                 .or_else(|| a.get("CodeContent"))
         })
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
-        .or_else(|| extract_edits_content(args));
+        .or_else(|| extract_antigravity_edits(args));
 
-    let cwd = payload
+    let base_cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned)
@@ -158,6 +196,14 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned)
         });
+    let tool_cwd = args
+        .and_then(|a| {
+            a.get("Cwd")
+                .or_else(|| a.get("cwd"))
+                .or_else(|| a.get("workdir"))
+        })
+        .and_then(Value::as_str);
+    let cwd = resolve_tool_cwd(base_cwd, tool_cwd);
 
     let session_id = payload
         .get("conversationId")
@@ -177,6 +223,7 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
         tool_kind,
         command,
         file_path,
+        file_paths,
         content,
         cwd,
         session_id,
@@ -185,13 +232,21 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
     }
 }
 
-fn extract_edits_content(args: Option<&Value>) -> Option<String> {
-    let edits = args?.get("Edits")?.as_array()?;
+fn extract_antigravity_edits(args: Option<&Value>) -> Option<String> {
+    let args = args?;
     let mut joined = String::new();
-    for e in edits {
-        if let Some(rep) = e.get("Replacement").and_then(Value::as_str) {
-            joined.push_str(rep);
-            joined.push('\n');
+    for key in ["Edits", "ReplacementChunks"] {
+        if let Some(arr) = args.get(key).and_then(Value::as_array) {
+            for e in arr {
+                if let Some(rep) = e
+                    .get("Replacement")
+                    .or_else(|| e.get("ReplacementContent"))
+                    .and_then(Value::as_str)
+                {
+                    joined.push_str(rep);
+                    joined.push('\n');
+                }
+            }
         }
     }
     if joined.is_empty() {
@@ -221,40 +276,87 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
         .or_else(|| payload.get("input"))
         .or_else(|| payload.get("args"));
 
-    // If tool_name is omitted (e.g. direct unit-test payload with only tool_input.command), infer Shell
     let mut tool_kind = classify_tool(&tool_name);
-    let command = input
-        .and_then(|i| i.get("command").or_else(|| i.get("cmd")))
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let is_apply_patch =
+        tool_name.eq_ignore_ascii_case("apply_patch") || tool_name.eq_ignore_ascii_case("patch");
+
+    let command = if is_apply_patch {
+        None
+    } else {
+        input
+            .and_then(|i| i.get("command").or_else(|| i.get("cmd")))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+
     if tool_kind == ToolKind::Other && command.is_some() && tool_name.is_empty() {
         tool_kind = ToolKind::Shell;
     }
 
-    let file_path = input
+    let mut file_paths = Vec::new();
+    if let Some(p) = input
         .and_then(|i| {
             i.get("file_path")
                 .or_else(|| i.get("filePath"))
                 .or_else(|| i.get("path"))
         })
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .filter(|s| !s.is_empty())
+    {
+        file_paths.push(p.to_string());
+    }
 
-    let content = input
+    let mut content = input
         .and_then(|i| {
             i.get("content")
                 .or_else(|| i.get("new_string"))
                 .or_else(|| i.get("newString"))
                 .or_else(|| i.get("newText"))
                 .or_else(|| i.get("patch"))
+                .or_else(|| i.get("patchText"))
         })
         .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+        .map(ToOwned::to_owned)
+        .or_else(|| extract_claude_multiedits(input));
 
-    let cwd = payload
+    if is_apply_patch {
+        let patch_text = input
+            .and_then(|i| {
+                i.get("patch")
+                    .or_else(|| i.get("patchText"))
+                    .or_else(|| i.get("command"))
+                    .or_else(|| i.get("input"))
+            })
+            .and_then(Value::as_str);
+        if let Some(patch) = patch_text {
+            let (patch_paths, added_lines) = parse_apply_patch(patch);
+            for pp in &patch_paths {
+                if !file_paths.contains(pp) {
+                    file_paths.push(pp.clone());
+                }
+            }
+            let is_structured_patch = !patch_paths.is_empty()
+                || patch.contains("*** Begin Patch")
+                || patch.contains("+++ ")
+                || patch.contains("@@");
+            if is_structured_patch {
+                content = (!added_lines.is_empty()).then_some(added_lines);
+            } else if !added_lines.is_empty() {
+                content = Some(added_lines);
+            }
+        }
+    }
+
+    let file_path = file_paths.first().cloned();
+
+    let base_cwd = payload
         .get("cwd")
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
+    let tool_cwd = input
+        .and_then(|i| i.get("workdir").or_else(|| i.get("cwd")))
+        .and_then(Value::as_str);
+    let cwd = resolve_tool_cwd(base_cwd, tool_cwd);
 
     let session_id = payload
         .get("session_id")
@@ -277,6 +379,7 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
         tool_kind,
         command,
         file_path,
+        file_paths,
         content,
         cwd,
         session_id,
@@ -285,21 +388,156 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
     }
 }
 
+fn extract_claude_multiedits(input: Option<&Value>) -> Option<String> {
+    let edits = input?.get("edits")?.as_array()?;
+    let mut joined = String::new();
+    for e in edits {
+        if let Some(ns) = e
+            .get("new_string")
+            .or_else(|| e.get("newString"))
+            .or_else(|| e.get("newText"))
+            .and_then(Value::as_str)
+        {
+            joined.push_str(ns);
+            joined.push('\n');
+        }
+    }
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ ")?;
+    let header_end = rest.find(" @@")?;
+    let body = &rest[..header_end];
+    let mut parts = body.split_whitespace();
+    let old_part = parts.next()?.strip_prefix('-')?;
+    let new_part = parts.next()?.strip_prefix('+')?;
+    let old_count = match old_part.split_once(',') {
+        Some((_, c)) => c.parse::<usize>().ok()?,
+        None => 1,
+    };
+    let new_count = match new_part.split_once(',') {
+        Some((_, c)) => c.parse::<usize>().ok()?,
+        None => 1,
+    };
+    Some((old_count, new_count))
+}
+
+pub fn parse_apply_patch(patch: &str) -> (Vec<String>, String) {
+    let mut paths = Vec::new();
+    let mut added = String::new();
+    let mut push_path = |p: &str| {
+        let p = p.trim();
+        if !p.is_empty() && p != "/dev/null" && !paths.iter().any(|x| x == p) {
+            paths.push(p.to_string());
+        }
+    };
+
+    let mut is_apply_patch_envelope = patch.contains("*** Begin Patch");
+    let mut udiff_old_rem: usize = 0;
+    let mut udiff_new_rem: usize = 0;
+
+    for line in patch.lines() {
+        if line == "*** Begin Patch" {
+            is_apply_patch_envelope = true;
+            continue;
+        }
+        if line == "*** End Patch" || line == "*** End of File" {
+            continue;
+        }
+        let mut matched_envelope_hdr = false;
+        for prefix in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                is_apply_patch_envelope = true;
+                push_path(rest);
+                matched_envelope_hdr = true;
+                break;
+            }
+        }
+        if matched_envelope_hdr {
+            continue;
+        }
+
+        if is_apply_patch_envelope {
+            if line.starts_with("@@") {
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('+') {
+                added.push_str(rest);
+                added.push('\n');
+            }
+            continue;
+        }
+
+        if udiff_old_rem > 0 || udiff_new_rem > 0 {
+            if let Some(rest) = line.strip_prefix('+') {
+                udiff_new_rem = udiff_new_rem.saturating_sub(1);
+                added.push_str(rest);
+                added.push('\n');
+            } else if line.starts_with('-') {
+                udiff_old_rem = udiff_old_rem.saturating_sub(1);
+            } else if line.starts_with('\\') {
+                // "\ No newline at end of file" does not consume hunk counts.
+            } else {
+                udiff_old_rem = udiff_old_rem.saturating_sub(1);
+                udiff_new_rem = udiff_new_rem.saturating_sub(1);
+            }
+            continue;
+        }
+
+        if let Some((old_c, new_c)) = parse_unified_hunk_counts(line) {
+            udiff_old_rem = old_c;
+            udiff_new_rem = new_c;
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("+++ ")
+            .or_else(|| line.strip_prefix("--- "))
+        {
+            let raw_path = rest.split('\t').next().unwrap_or(rest).trim();
+            let stripped = raw_path
+                .strip_prefix("a/")
+                .or_else(|| raw_path.strip_prefix("b/"))
+                .unwrap_or(raw_path);
+            push_path(stripped);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('+') {
+            added.push_str(rest);
+            added.push('\n');
+        }
+    }
+    (paths, added)
+}
+
 fn classify_tool(name: &str) -> ToolKind {
     match name.to_ascii_lowercase().as_str() {
         "bash" | "run_command" | "shell" | "exec" | "terminal" => ToolKind::Shell,
-        "write" | "edit" | "multiedit" | "write_file" | "edit_file" | "write_to_file"
-        | "replace_file_content" | "multi_replace_file_content" | "apply_patch" => {
-            ToolKind::FileWrite
-        }
+        "write"
+        | "edit"
+        | "multiedit"
+        | "write_file"
+        | "edit_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "apply_patch"
+        | "patch" => ToolKind::FileWrite,
         "read" | "read_file" | "view_file" => ToolKind::FileRead,
         _ => ToolKind::Other,
     }
 }
 
-/// Emit PreToolUse response according to each agent's exact contract.
-/// Returns the process exit code.
-pub fn emit_pre_tool(event: &HookEvent, decision: &Decision) -> i32 {
+pub fn emit_pre_tool(event: &HookEvent, decision: &Decision, ask_allow_fallback: bool) -> i32 {
     match event.agent {
         Agent::Antigravity => {
             let out = match decision {
@@ -353,6 +591,7 @@ pub fn emit_pre_tool(event: &HookEvent, decision: &Decision) -> i32 {
         },
         Agent::Codex => match decision {
             Decision::Allow => 0,
+            Decision::Ask(_) if ask_allow_fallback => 0,
             Decision::Rewrite(rewritten) => {
                 eprintln!(
                     "agent-hook blocked self-matching pkill/pgrep -f pattern. Re-run with bracketed pattern: {rewritten}"
@@ -367,6 +606,7 @@ pub fn emit_pre_tool(event: &HookEvent, decision: &Decision) -> i32 {
         Agent::OpenCode | Agent::Pi => {
             let out = match decision {
                 Decision::Allow => json!({ "decision": "allow" }),
+                Decision::Ask(_) if ask_allow_fallback => json!({ "decision": "allow" }),
                 Decision::Deny(reason) => json!({ "decision": "deny", "reason": reason }),
                 Decision::Ask(reason) => json!({ "decision": "ask", "reason": reason }),
                 Decision::Rewrite(rewritten) => {
