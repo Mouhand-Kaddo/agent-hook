@@ -1,0 +1,11 @@
+{
+  "blocked_command_substrings": [],
+  "protected_paths": [
+    "secrets.yaml",
+    "secrets.json"
+  ],
+  "allow_command_substrings": [],
+  "audit_log": "~/.cache/agent-hook/audit.jsonl",
+  "session_start_command": "",
+  "session_cache_ttl_secs": 120
+}

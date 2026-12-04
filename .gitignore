@@ -1,0 +1,6 @@
+/target/
+*.bak*
+*.tmp
+*.zst
+*.db
+__pycache__/

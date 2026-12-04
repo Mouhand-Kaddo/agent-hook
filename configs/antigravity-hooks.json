@@ -1,0 +1,35 @@
+{
+  "agent-hook-guard": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "agent-hook --agent agy session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-hook --agent agy pre-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agent-hook --agent agy post-tool",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
