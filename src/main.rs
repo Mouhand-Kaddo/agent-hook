@@ -1,6 +1,9 @@
 mod adapter;
+mod check;
+mod compact;
 mod gate;
 mod hydrate;
+mod prefix_audit;
 mod safety;
 mod self_match;
 mod session;
@@ -8,13 +11,17 @@ mod shell;
 mod sqlite_backup;
 mod statusline;
 mod stop_check;
+mod strict_json;
 
 use adapter::{
     Agent, Decision, emit_post_tool, emit_pre_tool, normalize_event, read_stdin_json,
     read_stdin_json_strict,
 };
+use check::handle_check;
+use compact::handle_compact;
 use gate::{GateConfig, run_gate};
 use hydrate::{HydrateConfig, run_hydrate};
+use prefix_audit::handle_prefix_audit;
 use safety::{UserRules, evaluate_pre_tool, record_post_tool, record_pre_tool_audit};
 use session::run_session_start;
 use sqlite_backup::{BackupConfig, run_sqlite_backup};
@@ -33,6 +40,9 @@ fn print_usage() {
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] [--worker] session-start\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\n\
            agent-hook statusline\n\
+           agent-hook compact [--mode auto|pytest|cargo|jest|make|diff] [--hook]\n\
+           agent-hook prefix-audit [--json] [--pricing anthropic|openai|gemini] [--read R --write W] [--check] FILE\n\
+           agent-hook check [--config PATH] [--rules-only] [--json]\n\
            agent-hook hydrate [--allow-copy] [--dirs node_modules,target,.venv] [src-repo] [dest-worktree]\n\
            agent-hook gate [--max-psi 40] [--slots 2] [--timeout 120] [--strict] -- <cmd...>\n\
            agent-hook sqlite-backup [--level 3] [--cache-kb 32768] [--threads 1] <src.db> <dest.db.zst>\n"
@@ -146,6 +156,9 @@ fn main() {
             run_stop_check(agent, &rules)
         }
         "statusline" => run_statusline(),
+        "compact" => handle_compact(rest),
+        "prefix-audit" => handle_prefix_audit(rest),
+        "check" => handle_check(config_path.as_deref(), rest),
         "hydrate" => handle_hydrate(rest),
         "gate" => handle_gate(rest),
         "sqlite-backup" => handle_sqlite_backup(rest),
