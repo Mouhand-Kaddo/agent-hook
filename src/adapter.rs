@@ -53,7 +53,6 @@ pub struct HookEvent {
     pub content: Option<String>,
     pub cwd: Option<String>,
     pub session_id: Option<String>,
-    pub error: Option<String>,
     pub raw_tool_input: Option<Map<String, Value>>,
 }
 
@@ -210,12 +209,6 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let error = payload
-        .get("error")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
     HookEvent {
         agent: Agent::Antigravity,
         event_name,
@@ -227,7 +220,6 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
         content,
         cwd,
         session_id,
-        error,
         raw_tool_input: args.and_then(Value::as_object).cloned(),
     }
 }
@@ -364,14 +356,6 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
-    let error = payload
-        .get("tool_response")
-        .and_then(|r| r.get("stderr").or_else(|| r.get("error")))
-        .or_else(|| payload.get("error"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-
     HookEvent {
         agent,
         event_name,
@@ -383,7 +367,6 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
         content,
         cwd,
         session_id,
-        error,
         raw_tool_input: input.and_then(Value::as_object).cloned(),
     }
 }
@@ -617,38 +600,4 @@ pub fn emit_pre_tool(event: &HookEvent, decision: &Decision, ask_allow_fallback:
             0
         }
     }
-}
-
-pub fn emit_post_tool(agent: Agent) -> i32 {
-    if matches!(agent, Agent::Antigravity | Agent::OpenCode | Agent::Pi) {
-        println!("{{}}");
-    }
-    0
-}
-
-pub fn emit_session_start(agent: Agent, message: Option<&str>) -> i32 {
-    match (agent, message) {
-        (Agent::Antigravity, Some(msg)) if !msg.is_empty() => {
-            let out = json!({
-                "injectSteps": [
-                    {
-                        "systemMessage": {
-                            "systemMessage": msg
-                        }
-                    }
-                ]
-            });
-            println!("{out}");
-        }
-        (Agent::Antigravity, _) => {
-            println!("{{}}");
-        }
-        (Agent::Claude | Agent::Codex | Agent::OpenCode | Agent::Pi, Some(msg))
-            if !msg.is_empty() =>
-        {
-            println!("{msg}");
-        }
-        _ => {}
-    }
-    0
 }

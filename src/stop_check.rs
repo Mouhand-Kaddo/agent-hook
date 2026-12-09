@@ -1,18 +1,17 @@
 use crate::adapter::{Agent, read_stdin_json};
 use crate::safety::UserRules;
-use crate::session::{
+use crate::shell::{fnv1a_hex, fnv1a_update};
+use crate::workspace::{
     append_private_file, default_cache_dir, ensure_private_dir, inspect_git_fast,
     is_private_owned_file, write_private_file_atomic,
 };
-use crate::shell::{fnv1a_hex, fnv1a_update};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
-use std::fs::{self, OpenOptions, Permissions};
-use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
     let payload = read_stdin_json();
@@ -211,160 +210,16 @@ pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
         }
     }
 
-    let mut cacheable = true;
-
-    if !rs.is_empty() {
-        let cargo_rs: Vec<&String> = rs
+    if !rs.is_empty()
+        && let Some(rustfmt) = resolve_bin(&repo_root, "rustfmt", false)
+    {
+        let rustfmt_errors: Vec<String> = rs
             .iter()
             .filter(|f| has_cargo_manifest_for_file(&repo_root, Path::new(f)))
+            .filter_map(|f| format_rust_file(&rustfmt, &repo_root, f).err())
             .collect();
-        if !cargo_rs.is_empty()
-            && let Some(rustfmt) = resolve_bin(&repo_root, "rustfmt", false)
-        {
-            let mut rustfmt_errors = Vec::new();
-            for f in cargo_rs {
-                let full_path = repo_root.join(f);
-                let Ok(meta_before) = fs::symlink_metadata(&full_path) else {
-                    continue;
-                };
-                if meta_before.file_type().is_symlink() || !meta_before.file_type().is_file() {
-                    continue;
-                }
-                let Ok(orig) = fs::read(&full_path) else {
-                    cacheable = false;
-                    continue;
-                };
-                let ed = detect_cargo_edition_for_file(&repo_root, Path::new(f));
-                let mut cmd = Command::new(&rustfmt);
-                if let Some(edition) = ed {
-                    cmd.args(["--edition", &edition]);
-                }
-                let run_dir = full_path.parent().unwrap_or(&repo_root);
-                let mut child = match cmd
-                    .current_dir(run_dir)
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        rustfmt_errors.push(format!("{f}: failed to launch rustfmt: {e}"));
-                        cacheable = false;
-                        continue;
-                    }
-                };
-                if let Some(mut stdin) = child.stdin.take() {
-                    let _ = stdin.write_all(&orig);
-                }
-                let out = match child.wait_with_output() {
-                    Ok(o) => o,
-                    Err(e) => {
-                        rustfmt_errors.push(format!("{f}: rustfmt wait failed: {e}"));
-                        cacheable = false;
-                        continue;
-                    }
-                };
-                if out.status.success() {
-                    let unchanged = OpenOptions::new()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(&full_path)
-                        .ok()
-                        .and_then(|mut file| {
-                            let same_inode = file
-                                .metadata()
-                                .map(|m| m.ino() == meta_before.ino() && m.file_type().is_file())
-                                .unwrap_or(false);
-                            if !same_inode {
-                                return None;
-                            }
-                            let mut current = Vec::new();
-                            file.read_to_end(&mut current).ok()?;
-                            Some(current == orig)
-                        })
-                        .unwrap_or(false);
-
-                    if !unchanged {
-                        cacheable = false;
-                    } else if out.stdout != orig {
-                        let parent = full_path.parent().unwrap_or(&repo_root);
-                        let nanos = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map(|d| d.as_nanos())
-                            .unwrap_or(0);
-                        let tmp_path = parent.join(format!(
-                            ".agent-hook-fmt-{}-{nanos}.tmp",
-                            std::process::id()
-                        ));
-                        let mode = meta_before.mode() & 0o777;
-                        let staged = OpenOptions::new()
-                            .write(true)
-                            .create_new(true)
-                            .mode(mode)
-                            .custom_flags(libc::O_NOFOLLOW)
-                            .open(&tmp_path)
-                            .and_then(|mut tmp_file| {
-                                tmp_file.write_all(&out.stdout)?;
-                                tmp_file.set_permissions(Permissions::from_mode(mode))?;
-                                tmp_file.flush()
-                            });
-                        match staged {
-                            Ok(()) => {
-                                let still_unchanged = OpenOptions::new()
-                                    .read(true)
-                                    .custom_flags(libc::O_NOFOLLOW)
-                                    .open(&full_path)
-                                    .ok()
-                                    .and_then(|mut file| {
-                                        let same_inode = file
-                                            .metadata()
-                                            .map(|m| {
-                                                m.ino() == meta_before.ino()
-                                                    && m.file_type().is_file()
-                                            })
-                                            .unwrap_or(false);
-                                        if !same_inode {
-                                            return None;
-                                        }
-                                        let mut current = Vec::new();
-                                        file.read_to_end(&mut current).ok()?;
-                                        Some(current == orig)
-                                    })
-                                    .unwrap_or(false);
-                                if still_unchanged {
-                                    if let Err(e) = fs::rename(&tmp_path, &full_path) {
-                                        let _ = fs::remove_file(&tmp_path);
-                                        rustfmt_errors.push(format!(
-                                            "{f}: failed to save formatted file: {e}"
-                                        ));
-                                        cacheable = false;
-                                    }
-                                } else {
-                                    let _ = fs::remove_file(&tmp_path);
-                                    cacheable = false;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = fs::remove_file(&tmp_path);
-                                rustfmt_errors
-                                    .push(format!("{f}: failed to write formatted output: {e}"));
-                                cacheable = false;
-                            }
-                        }
-                    }
-                } else {
-                    let msg = combined_output(&out).replace("<stdin>", f);
-                    rustfmt_errors.push(if msg.is_empty() {
-                        format!("{f}: rustfmt failed")
-                    } else {
-                        msg
-                    });
-                }
-            }
-            if !rustfmt_errors.is_empty() {
-                push_section(&mut sections, "rustfmt", &rustfmt_errors.join("\n"));
-            }
+        if !rustfmt_errors.is_empty() {
+            push_section(&mut sections, "rustfmt", &rustfmt_errors.join("\n"));
         }
     }
 
@@ -391,7 +246,7 @@ pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
         }
     }
 
-    if cache_trusted && sections.is_empty() && cacheable {
+    if cache_trusted && sections.is_empty() {
         let post_state = compute_state_fingerprint(&repo_root, &changed_files);
         let _ = write_private_file_atomic(&cache_dir, &state_file, post_state.as_bytes());
     }
@@ -436,6 +291,48 @@ fn emit_stop(agent: Agent, block_reason: Option<&str>) -> i32 {
         }
     }
     0
+}
+
+fn format_rust_file(rustfmt: &Path, repo_root: &Path, rel_file: &str) -> Result<(), String> {
+    let full_path = repo_root.join(rel_file);
+    let is_regular_file = fs::symlink_metadata(&full_path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false);
+    if !is_regular_file {
+        return Ok(());
+    }
+    let original = fs::read(&full_path).map_err(|e| format!("{rel_file}: {e}"))?;
+
+    let mut cmd = Command::new(rustfmt);
+    if let Some(edition) = detect_cargo_edition_for_file(repo_root, Path::new(rel_file)) {
+        cmd.args(["--edition", &edition]);
+    }
+    let mut child = cmd
+        .current_dir(full_path.parent().unwrap_or(repo_root))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{rel_file}: failed to launch rustfmt: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(&original);
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{rel_file}: rustfmt wait failed: {e}"))?;
+    if !out.status.success() {
+        let msg = combined_output(&out).replace("<stdin>", rel_file);
+        return Err(if msg.is_empty() {
+            format!("{rel_file}: rustfmt failed")
+        } else {
+            msg
+        });
+    }
+    if out.stdout != original {
+        fs::write(&full_path, &out.stdout)
+            .map_err(|e| format!("{rel_file}: failed to save formatted file: {e}"))?;
+    }
+    Ok(())
 }
 
 fn has_cargo_manifest_for_file(repo_root: &Path, rel_file: &Path) -> bool {
@@ -487,6 +384,27 @@ fn parse_cargo_edition(cargo_toml: &Path) -> Option<String> {
     None
 }
 
+const DEPENDENCY_OR_BUILD_DIRS: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "site-packages",
+    "__pycache__",
+    "vendor",
+    "target",
+    "dist",
+    "build",
+    ".next",
+];
+
+fn is_dependency_or_build_path(path: &str) -> bool {
+    Path::new(path).components().any(|c| {
+        c.as_os_str()
+            .to_str()
+            .is_some_and(|name| DEPENDENCY_OR_BUILD_DIRS.contains(&name))
+    })
+}
+
 fn list_changed_files(repo_root: &Path) -> (Vec<String>, HashSet<String>) {
     let Ok(out) = Command::new("git")
         .args([
@@ -530,6 +448,9 @@ fn list_changed_files(repo_root: &Path) -> (Vec<String>, HashSet<String>) {
             continue;
         }
         if x == '?' && y == '?' {
+            if is_dependency_or_build_path(&path) {
+                continue;
+            }
             untracked.insert(path.clone());
         }
         files.push(path);
@@ -846,6 +767,31 @@ fn push_section(sections: &mut Vec<String>, title: &str, body: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_dependency_and_build_folders_are_not_checked() {
+        for skipped in [
+            "bridge/node_modules/@types/node/events.d.ts",
+            ".venv/lib/python3.15/site-packages/x.py",
+            "target/debug/build/out.rs",
+            "ui/dist/app.js",
+        ] {
+            assert!(
+                is_dependency_or_build_path(skipped),
+                "expected skip: {skipped}"
+            );
+        }
+        for checked in [
+            "src/builder.rs",
+            "app/distance.py",
+            "ui/src/node_modules_shim.ts",
+        ] {
+            assert!(
+                !is_dependency_or_build_path(checked),
+                "expected check: {checked}"
+            );
+        }
+    }
 
     #[test]
     fn detects_error_suppression_comments_without_false_positives() {

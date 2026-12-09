@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-import concurrent.futures
 import json
 import os
-import sqlite3
 import statistics
 import subprocess
 import tempfile
@@ -124,84 +122,3 @@ with tempfile.TemporaryDirectory() as td:
 
     bench_cmd("Python minimal (/bin/sh -c)", f"python3 {py_min}", p_claude, shell=True)
     bench_cmd("Python typical stdlib (/bin/sh -c)", f"python3 {py_typ}", p_claude, shell=True)
-
-    print("\n=== 3. SessionStart benchmark (cold vs cached vs worker lane) ===")
-    cfg_path = os.path.join(td, "rules.json")
-    with open(cfg_path, "w") as f:
-        json.dump({
-            "session_start_command": "python3 -c 'import time; time.sleep(0.25); print(\"vault=ready\")'",
-            "session_cache_ttl_secs": 120
-        }, f)
-    env = os.environ.copy()
-    env["XDG_CACHE_HOME"] = os.path.join(td, "cache")
-    ss_payload = json.dumps({"hookEventName": "SessionStart", "cwd": os.getcwd()}).encode()
-
-    t0 = time.perf_counter()
-    r1 = subprocess.run([BIN, "--agent", "agy", "--config", cfg_path, "session-start"], input=ss_payload, stdout=subprocess.PIPE, env=env, check=True)
-    cold_ms = (time.perf_counter() - t0) * 1000
-
-    warm_times = []
-    for _ in range(25):
-        t0 = time.perf_counter()
-        r2 = subprocess.run([BIN, "--agent", "agy", "--config", cfg_path, "session-start"], input=ss_payload, stdout=subprocess.PIPE, env=env, check=True)
-        warm_times.append((time.perf_counter() - t0) * 1000)
-    warm_ms = statistics.median(warm_times)
-
-    t0 = time.perf_counter()
-    r3 = subprocess.run([BIN, "--agent", "agy", "--config", cfg_path, "--worker", "session-start"], input=ss_payload, stdout=subprocess.PIPE, env=env, check=True)
-    worker_ms = (time.perf_counter() - t0) * 1000
-
-    assert b"vault=ready" in r1.stdout and r1.stdout == r2.stdout
-    assert r3.stdout.strip() == b"{}"
-    print(f"SessionStart cold (with 250ms probe):      {cold_ms:6.2f}ms")
-    print(f"SessionStart warm cache hit (median):      {warm_ms:6.2f}ms")
-    print(f"SessionStart --worker lane (skipped):      {worker_ms:6.2f}ms")
-
-    print("\n=== 4. PSI gate + flock concurrency test ===")
-    # 4a: Mock high PSI > 40% with --strict and 1s timeout -> must fail with exit 75
-    high_psi = os.path.join(td, "high_psi")
-    with open(high_psi, "w") as f:
-        f.write("some avg10=67.50 avg60=55.00 avg300=40.00 total=999\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-    r = subprocess.run([BIN, "gate", "--max-psi", "40", "--timeout", "1", "--strict", "--psi-path", high_psi, "--lock-dir", os.path.join(td, "locks1"), "--", "true"], stderr=subprocess.PIPE)
-    assert r.returncode == 75, f"Expected exit 75 under high PSI, got {r.returncode}"
-
-    # 4b: Two concurrent 0.35s tasks with --slots 1 -> must serialize (~0.7s+, not ~0.35s)
-    low_psi = os.path.join(td, "low_psi")
-    with open(low_psi, "w") as f:
-        f.write("some avg10=5.00 avg60=2.00 avg300=1.00 total=10\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n")
-    lock_dir = os.path.join(td, "locks2")
-    t0 = time.perf_counter()
-    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-        futs = [
-            ex.submit(subprocess.run, [BIN, "gate", "--slots", "1", "--psi-path", low_psi, "--lock-dir", lock_dir, "--", "python3", "-c", "import time; time.sleep(0.35)"], check=True, stderr=subprocess.PIPE)
-            for _ in range(2)
-        ]
-        for fut in futs:
-            fut.result()
-    par_ms = (time.perf_counter() - t0) * 1000
-    assert par_ms >= 650, f"Expected serialization >= 650ms, got {par_ms:.1f}ms"
-    print(f"High PSI (>40%) strict block: PASSED (exit 75); --slots 1 serialization of 2×350ms jobs: {par_ms:.0f}ms PASSED")
-
-    print("\n=== 5. SQLite VACUUM INTO + zstd backup & integrity check ===")
-    src_db = os.path.join(td, "app.db")
-    dst_zst = os.path.join(td, "app.db.zst")
-    restored_db = os.path.join(td, "restored.db")
-    conn = sqlite3.connect(src_db)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body TEXT)")
-    conn.executemany("INSERT INTO items (body) VALUES (?)", [(f"row_{i}_" + "x"*300,) for i in range(40000)])
-    conn.commit()
-    conn.execute("DELETE FROM items WHERE id % 2 = 0")
-    conn.commit()
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    conn.close()
-
-    r = subprocess.run([BIN, "sqlite-backup", "--level", "3", src_db, dst_zst], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    print(r.stdout.decode().strip())
-    subprocess.run(["zstd", "-d", "-q", dst_zst, "-o", restored_db], check=True)
-    c2 = sqlite3.connect(restored_db)
-    integ = c2.execute("PRAGMA integrity_check").fetchone()[0]
-    cnt = c2.execute("SELECT COUNT(*) FROM items").fetchone()[0]
-    c2.close()
-    assert integ == "ok" and cnt == 20000, f"Integrity={integ}, count={cnt}"
-    print(f"Restored DB integrity_check={integ}, row_count={cnt} PASSED.")

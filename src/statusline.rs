@@ -1,5 +1,5 @@
 use crate::adapter::read_stdin_json;
-use crate::session::{abbreviate_oid, inspect_git_fast};
+use crate::workspace::{abbreviate_oid, inspect_git_fast};
 use serde_json::Value;
 use std::path::Path;
 

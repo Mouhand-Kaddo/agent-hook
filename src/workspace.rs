@@ -1,142 +1,12 @@
-use crate::adapter::{Agent, HookEvent, emit_session_start};
-use crate::safety::UserRules;
-use crate::shell::fnv1a_hex;
-use serde::{Deserialize, Serialize};
 use std::fs::{self, DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Serialize, Deserialize)]
-struct SessionCacheEntry {
-    created_at: u64,
-    fingerprint: String,
-    summary: String,
-}
-
-pub fn run_session_start(
-    agent: Agent,
-    event: &HookEvent,
-    rules: &UserRules,
-    worker_mode: bool,
-    cache_dir_override: Option<&Path>,
-) -> i32 {
-    if worker_mode
-        || std::env::var("AGENT_HOOK_WORKER")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
-    {
-        return emit_session_start(agent, None);
-    }
-
-    let cwd = event
-        .cwd
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let ttl = rules.session_cache_ttl_secs.unwrap_or(120);
-    let now = unix_now();
-    let (repo_root, head_ref, index_mtime) = inspect_git_fast(&cwd);
-    let cmd_hash = fnv1a_hex(
-        rules
-            .session_start_command
-            .as_deref()
-            .unwrap_or("")
-            .as_bytes(),
-    );
-    let fingerprint = format!("{head_ref}|{index_mtime}|{cmd_hash}");
-
-    let cache_dir = cache_dir_override
-        .map(PathBuf::from)
-        .unwrap_or_else(default_cache_dir);
-    let cache_trusted = ensure_private_dir(&cache_dir);
-    let key = fnv1a_hex(repo_root.to_string_lossy().as_bytes());
-    let cache_file = cache_dir.join(format!("session-{key}.json"));
-
-    if cache_trusted
-        && is_private_owned_file(&cache_file)
-        && let Ok(raw) = fs::read_to_string(&cache_file)
-        && let Ok(entry) = serde_json::from_str::<SessionCacheEntry>(&raw)
-        && entry.fingerprint == fingerprint
-        && now.saturating_sub(entry.created_at) <= ttl
-    {
-        return emit_session_start(agent, Some(&entry.summary));
-    }
-
-    let mut parts = Vec::new();
-    if let Some(branch) = head_ref.strip_prefix("ref: refs/heads/")
-        && !branch.is_empty()
-    {
-        parts.push(format!("branch={branch}"));
-    } else if let Some(short) = abbreviate_oid(&head_ref, 10) {
-        parts.push(format!("head={short}"));
-    }
-
-    let mut markers = Vec::new();
-    for (file, label) in [
-        ("Cargo.toml", "rust"),
-        ("package.json", "node"),
-        ("pyproject.toml", "python"),
-        ("go.mod", "go"),
-        ("Makefile", "make"),
-    ] {
-        if repo_root.join(file).exists() {
-            markers.push(label);
-        }
-    }
-    if !markers.is_empty() {
-        parts.push(format!("stack={}", markers.join(",")));
-    }
-
-    if let Some(cmd) = rules
-        .session_start_command
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        && let Ok(out) = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(cmd)
-            .current_dir(&repo_root)
-            .output()
-        && out.status.success()
-    {
-        let extra = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !extra.is_empty() {
-            parts.push(extra);
-        }
-    }
-
-    let summary = if parts.is_empty() {
-        String::new()
-    } else {
-        format!("[workspace] {}", parts.join(" | "))
-    };
-
-    if cache_trusted {
-        let entry = SessionCacheEntry {
-            created_at: now,
-            fingerprint,
-            summary: summary.clone(),
-        };
-        if let Ok(encoded) = serde_json::to_string(&entry) {
-            let _ = write_private_file_atomic(&cache_dir, &cache_file, encoded.as_bytes());
-        }
-    }
-
-    let msg = if summary.is_empty() {
-        None
-    } else {
-        Some(summary.as_str())
-    };
-    emit_session_start(agent, msg)
-}
 
 pub(crate) fn abbreviate_oid(head_ref: &str, max_len: usize) -> Option<&str> {
     let trimmed = head_ref.trim();
@@ -288,11 +158,4 @@ pub fn default_cache_dir() -> PathBuf {
     }
     let uid = unsafe { libc::geteuid() };
     std::env::temp_dir().join(format!("agent-hook-cache-{uid}"))
-}
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }

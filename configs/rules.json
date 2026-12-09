@@ -13,7 +13,5 @@
     "~/work_projects",
     "~/.t3/worktrees",
     "~/.t3/scratch"
-  ],
-  "session_start_command": "",
-  "session_cache_ttl_secs": 120
+  ]
 }

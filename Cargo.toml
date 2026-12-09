@@ -1,8 +1,8 @@
 [package]
 name = "agent-hook"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Fast cross-agent hook binary (Claude Code, Antigravity, Codex) with cached session-start, Linux PSI build gate, and SQLite VACUUM INTO + zstd backup."
+description = "Cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi): pre-tool safety guard with pkill/pgrep self-match rewrite, stop-time format and lint check, statusline."
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

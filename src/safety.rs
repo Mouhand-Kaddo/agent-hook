@@ -1,10 +1,10 @@
 use crate::adapter::{Decision, HookEvent, ToolKind};
 use crate::self_match::{SelfMatchOutcome, rewrite_self_match};
-use crate::session::append_private_file;
 use crate::shell::{
     expand_env_split_args, extract_nested_shell, is_cmd_subst_token, parse_pipelines,
-    parse_pipelines_checked, unwrap_command,
+    parse_pipelines_checked, parse_shell_c_flag, unwrap_command,
 };
+use crate::workspace::append_private_file;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,6 @@ pub struct UserRules {
     pub audit_log_commands: bool,
     pub ask_fallback: Option<String>,
     pub trusted_roots: Vec<String>,
-    pub session_start_command: Option<String>,
-    pub session_cache_ttl_secs: Option<u64>,
 }
 
 impl UserRules {
@@ -201,12 +199,8 @@ fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -
                     );
                 };
                 let left_exe = left_res.map(|(e, _)| e);
-                let right_exe = right_res.map(|(e, _)| e);
                 if matches!(left_exe.as_deref(), Some("curl" | "wget"))
-                    && matches!(
-                        right_exe.as_deref(),
-                        Some("sh" | "bash" | "zsh" | "dash" | "python" | "python3" | "perl")
-                    )
+                    && right_res.is_some_and(|(exe, args)| executes_stdin(&exe, &args))
                 {
                     return Decision::Deny(
                         "Piping remote download (curl/wget) directly into a shell/interpreter is blocked"
@@ -283,6 +277,26 @@ fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -
     }
 
     pending_ask.unwrap_or(Decision::Allow)
+}
+
+fn executes_stdin(exe: &str, args: &[String]) -> bool {
+    let has_operand = args
+        .iter()
+        .any(|a| !a.starts_with('-') && !a.starts_with('+'));
+    match exe {
+        "sh" | "bash" | "zsh" | "dash" => {
+            let runs_c_string = args.iter().any(|a| parse_shell_c_flag(a).0);
+            let reads_stdin = args.iter().any(|a| a == "-s" || a == "-");
+            !runs_c_string && (reads_stdin || !has_operand)
+        }
+        "python" | "python3" | "perl" => {
+            let inline_program = args
+                .iter()
+                .any(|a| matches!(a.as_str(), "-c" | "-m" | "-e" | "-E"));
+            !inline_program && !has_operand
+        }
+        _ => false,
+    }
 }
 
 fn check_single_command(
@@ -599,10 +613,11 @@ fn check_single_path_spelling(path: &str, rules: &UserRules) -> Option<String> {
         .and_then(|s| s.to_str())
         .unwrap_or(path);
 
-    if matches!(
-        fname,
-        ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
-    ) {
+    if fname.starts_with(".env.")
+        && [".example", ".sample", ".template", ".dist"]
+            .iter()
+            .any(|suffix| fname.ends_with(suffix))
+    {
         return None;
     }
 
@@ -645,8 +660,16 @@ fn is_hard_secret_file(path: &str) -> bool {
         "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa" | ".netrc"
     ) || norm == ".aws/credentials"
         || norm.ends_with("/.aws/credentials")
-        || fname.ends_with(".pem")
+        || (fname.ends_with(".pem") && !is_public_certificate_name(fname))
         || fname.ends_with(".p12")
+}
+
+fn is_public_certificate_name(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    !lower.contains("key")
+        && ["cert", "chain", "bundle", "pub", "ca."]
+            .iter()
+            .any(|marker| lower.contains(marker))
 }
 
 fn detect_secret_in_text(text: &str) -> Option<String> {
@@ -796,42 +819,6 @@ pub fn record_pre_tool_audit(event: &HookEvent, decision: &Decision, rules: &Use
             "detail": detail,
             "cmd": cmd_field,
             "path": event.file_path,
-        }),
-    );
-}
-
-pub fn record_post_tool(event: &HookEvent, rules: &UserRules) {
-    let Some(log_path) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-
-    let cmd_field = if rules.audit_log_commands {
-        event.command.clone()
-    } else {
-        redacted_command_name(event.command.as_deref())
-    };
-
-    let err_field = if rules.audit_log_commands {
-        event.error.clone()
-    } else {
-        event.error.as_ref().map(|_| "error".to_string())
-    };
-
-    append_audit_line(
-        log_path,
-        serde_json::json!({
-            "ts": ts,
-            "agent": event.agent.as_str(),
-            "session": event.session_id,
-            "event": event.event_name,
-            "tool": event.tool_name,
-            "cmd": cmd_field,
-            "path": event.file_path,
-            "err": err_field,
         }),
     );
 }
