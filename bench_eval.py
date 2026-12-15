@@ -9,6 +9,13 @@ import time
 BIN = os.path.abspath("target/release/agent-hook")
 assert os.path.exists(BIN), f"Binary not found: {BIN}"
 
+sandbox = tempfile.TemporaryDirectory()
+os.environ["XDG_CONFIG_HOME"] = sandbox.name
+config = os.path.join(sandbox.name, "agent-hook")
+os.mkdir(config, 0o700)
+with open(os.path.join(config, "rules.json"), "w") as f:
+    json.dump({"audit_log": os.path.join(sandbox.name, "audit.jsonl")}, f)
+
 def run_hook(args, payload, shell=False):
     cmd = f"{BIN} {' '.join(args)}" if shell else [BIN, *args]
     return subprocess.run(
@@ -102,7 +109,7 @@ def bench_cmd(label, cmd, payload_bytes, shell=True, n=40):
         ts.append((time.perf_counter() - t0) * 1000)
     med = statistics.median(ts)
     p95 = sorted(ts)[int(0.95 * len(ts))]
-    print(f"{label:42s} 1-phase={med:6.2f}ms (p95 {p95:5.2f}ms) | Pre+Post={med*2:6.2f}ms")
+    print(f"{label:42s} 1-phase={med:6.2f}ms (p95 {p95:5.2f}ms)")
     return med
 
 p_claude = json.dumps(claude_safe).encode()

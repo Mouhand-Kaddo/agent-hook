@@ -1,274 +1,288 @@
-use crate::adapter::{Agent, read_stdin_json};
-use crate::safety::UserRules;
-use crate::shell::{fnv1a_hex, fnv1a_update};
+mod checks;
+mod suppressions;
+
+use crate::adapter::{Agent, read_stdin_json_strict};
+use crate::safety::{UserRules, append_audit_line, check_protected_path};
+use crate::shell::fnv1a_hex;
 use crate::workspace::{
-    append_private_file, default_cache_dir, ensure_private_dir, inspect_git_fast,
-    is_private_owned_file, write_private_file_atomic,
+    default_cache_dir, ensure_private_dir, inspect_git_fast, is_private_owned_file,
+    write_private_file_atomic,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::UNIX_EPOCH;
+use std::process::Command;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    owned_files: HashSet<String>,
+    #[serde(default)]
+    isolated: bool,
+}
+
+#[derive(Default)]
+struct Report {
+    files: usize,
+    fix: bool,
+    checks: Vec<Value>,
+    issues: Vec<String>,
+}
+
+impl Report {
+    fn record(&mut self, name: &str, start: Instant, result: Result<(), String>) {
+        self.checks.push(json!({
+            "name": name,
+            "passed": result.is_ok(),
+            "duration_us": start.elapsed().as_micros(),
+        }));
+        if let Err(msg) = result {
+            self.issues.push(format!("## {name}\n{msg}"));
+        }
+    }
+}
 
 pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
-    let payload = read_stdin_json();
-    let agent = crate::adapter::detect_agent(explicit_agent, &payload);
+    let start = Instant::now();
+    let input = read_stdin_json_strict();
+    let payload = input.as_ref().unwrap_or(&Value::Null);
+    let agent = crate::adapter::detect_agent(explicit_agent, payload);
+    let session = payload
+        .get("session_id")
+        .or_else(|| payload.get("conversationId"))
+        .and_then(Value::as_str);
+    let worker = payload.get("agent_id").and_then(Value::as_str);
+    let mut report = Report::default();
+    let outcome = match input.as_ref() {
+        Ok(_) => check(payload, agent, rules, &mut report),
+        Err(_) => Err("Malformed Stop payload".into()),
+    }
+    .unwrap_or_else(|err| {
+        report.issues.push(err);
+        "error"
+    });
+    if let Some(log) = rules.audit_log.as_deref().filter(|s| !s.is_empty()) {
+        append_audit_line(
+            log,
+            json!({
+                "ts": SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+                "event": "Stop",
+                "agent": agent.as_str(),
+                "session": session,
+                "worker": worker,
+                "outcome": outcome,
+                "duration_us": start.elapsed().as_micros(),
+                "files": report.files,
+                "fix": report.fix,
+                "checks": report.checks,
+            }),
+        );
+    }
+    if report.issues.is_empty() {
+        return emit_stop(agent, None);
+    }
+    let body = report.issues.join("\n");
+    let mut excerpt = body
+        .lines()
+        .take(80)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(6000)
+        .collect::<String>();
+    if excerpt.len() < body.len() {
+        excerpt.push_str("\n…");
+    }
+    let reason = format!(
+        "Stop-hook check: fix issues caused by your changes. Leave unrelated work alone. Report unavailable checks and justify any new suppressions.\n\n{excerpt}"
+    );
+    emit_stop(agent, Some(&reason))
+}
 
+fn check(
+    payload: &Value,
+    agent: Agent,
+    rules: &UserRules,
+    report: &mut Report,
+) -> Result<&'static str, String> {
     if agent == Agent::Antigravity
         && let Some(reason) = payload.get("terminationReason").and_then(Value::as_str)
         && !reason.is_empty()
         && reason != "NO_TOOL_CALL"
     {
-        return emit_stop(agent, None);
+        return Ok("termination");
     }
-
-    let active = payload
-        .get("stop_hook_active")
-        .or_else(|| payload.get("stopHookActive"))
-        .or_else(|| payload.get("continuationActive"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-
-    if active {
-        return emit_stop(agent, None);
+    if ["stop_hook_active", "stopHookActive", "continuationActive"]
+        .iter()
+        .any(|k| payload.get(k) == Some(&Value::Bool(true)))
+    {
+        return Ok("recursion");
     }
-
     let cwd = payload
         .get("cwd")
+        .or_else(|| payload.pointer("/workspacePaths/0"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            payload
-                .get("workspacePaths")
-                .and_then(Value::as_array)
-                .and_then(|a| a.first())
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-        })
-        .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
-
-    let (repo_root, head_ref, _) = inspect_git_fast(&cwd);
+    let (root, head_ref, _) = inspect_git_fast(
+        &cwd.canonicalize()
+            .map_err(|e| format!("Stop directory: {e}"))?,
+    );
     if head_ref == "none" {
-        return emit_stop(agent, None);
+        return Ok("outside_repo");
     }
 
     // Never run git subprocesses or repo-local tooling inside untrusted repositories.
-    if !rules.is_trusted_repo(&repo_root) {
-        return emit_stop(agent, None);
+    if !rules.is_trusted_repo(&root) {
+        return Ok("untrusted");
     }
 
-    let base_cache_dir = default_cache_dir();
-    let cache_dir = base_cache_dir.join("stop");
-    let cache_trusted = ensure_private_dir(&base_cache_dir) && ensure_private_dir(&cache_dir);
-    let repo_key = fnv1a_hex(repo_root.to_string_lossy().as_bytes());
-
-    let (changed_files, untracked_set) = list_changed_files(&repo_root);
-    if changed_files.is_empty() {
-        return emit_stop(agent, None);
+    let scope = payload
+        .get("agent_hook")
+        .map(|v| serde_json::from_value::<Scope>(v.clone()))
+        .transpose()
+        .map_err(|_| "Invalid agent_hook scope")?;
+    report.fix = scope.as_ref().is_some_and(|s| s.isolated);
+    let changes = changes(&root, rules, scope.as_ref())?;
+    report.files = changes.files.len();
+    if changes.files.is_empty() {
+        return Ok("no_files");
     }
-
-    let state_file = cache_dir.join(format!("{repo_key}.state"));
-    let current_state = compute_state_fingerprint(&repo_root, &changed_files);
-    if cache_trusted
-        && is_private_owned_file(&state_file)
-        && fs::read_to_string(&state_file)
-            .map(|s| s.trim() == current_state)
-            .unwrap_or(false)
-    {
-        return emit_stop(agent, None);
-    }
-
-    let mut py = Vec::new();
-    let mut js = Vec::new();
-    let mut go = Vec::new();
-    let mut rs = Vec::new();
-    for f in &changed_files {
-        match Path::new(f).extension().and_then(|e| e.to_str()) {
-            Some("py" | "pyi") => py.push(f.clone()),
-            Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs") => js.push(f.clone()),
-            Some("go") => go.push(f.clone()),
-            Some("rs") => rs.push(f.clone()),
-            _ => {}
-        }
-    }
-
-    let mut sections = Vec::new();
-
-    if !py.is_empty()
-        && (repo_root.join("ruff.toml").exists()
-            || repo_root.join(".ruff.toml").exists()
-            || file_contains(&repo_root.join("pyproject.toml"), "[tool.ruff"))
-        && let Some(ruff) = resolve_bin(&repo_root, "ruff", true)
-    {
-        let _ = Command::new(&ruff)
-            .args(["format", "-q", "--"])
-            .args(&py)
-            .current_dir(&repo_root)
-            .output();
-        if let Ok(out) = Command::new(&ruff)
-            .args(["check", "--fix", "-q", "--output-format", "concise", "--"])
-            .args(&py)
-            .current_dir(&repo_root)
-            .output()
-            && !out.status.success()
-        {
-            push_section(&mut sections, "ruff", &combined_output(&out));
-        }
-    }
-
-    if !js.is_empty() {
-        if (repo_root.join("biome.json").exists() || repo_root.join("biome.jsonc").exists())
-            && let Some(biome) = resolve_bin(&repo_root, "biome", true)
-        {
-            if let Ok(out) = Command::new(&biome)
-                .args([
-                    "check",
-                    "--write",
-                    "--diagnostic-level=error",
-                    "--reporter=github",
-                    "--",
-                ])
-                .args(&js)
-                .current_dir(&repo_root)
-                .output()
-                && !out.status.success()
-            {
-                let raw = combined_output(&out);
-                let filtered: Vec<&str> = raw.lines().filter(|l| l.starts_with("::")).collect();
-                let body = if filtered.is_empty() {
-                    raw
-                } else {
-                    filtered.join("\n")
-                };
-                push_section(&mut sections, "biome", &body);
-            }
-        } else {
-            if (has_file_prefix(&repo_root, ".prettierrc")
-                || has_file_prefix(&repo_root, "prettier.config.")
-                || file_contains(&repo_root.join("package.json"), "\"prettier\""))
-                && let Some(prettier) = resolve_bin(&repo_root, "prettier", true)
-            {
-                let _ = Command::new(&prettier)
-                    .args(["--write", "--ignore-unknown", "--log-level", "silent", "--"])
-                    .args(&js)
-                    .current_dir(&repo_root)
-                    .output();
-            }
-            if (has_file_prefix(&repo_root, "eslint.config.")
-                || has_file_prefix(&repo_root, ".eslintrc")
-                || file_contains(&repo_root.join("package.json"), "\"eslintConfig\""))
-                && let Some(eslint) = resolve_bin(&repo_root, "eslint", true)
-                && let Ok(out) = Command::new(&eslint)
-                    .args(["--fix", "--quiet", "--"])
-                    .args(&js)
-                    .current_dir(&repo_root)
-                    .output()
-                && !out.status.success()
-            {
-                push_section(&mut sections, "eslint", &combined_output(&out));
-            }
-        }
-    }
-
-    if !go.is_empty()
-        && repo_root.join("go.mod").exists()
-        && let Some(go_bin) = resolve_bin(&repo_root, "go", false)
-    {
-        if let Some(gofmt) = resolve_bin(&repo_root, "gofmt", false) {
-            let _ = Command::new(&gofmt)
-                .args(["-w", "--"])
-                .args(&go)
-                .current_dir(&repo_root)
-                .output();
-        }
-        let pkgs: BTreeSet<String> = go
-            .iter()
-            .map(|f| {
-                let dir = Path::new(f)
-                    .parent()
-                    .and_then(|p| p.to_str())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(".");
-                format!("./{dir}")
-            })
-            .collect();
-        if let Ok(out) = Command::new(&go_bin)
-            .arg("vet")
-            .args(&pkgs)
-            .current_dir(&repo_root)
-            .output()
-            && !out.status.success()
-        {
-            let raw = combined_output(&out);
-            let filtered: Vec<&str> = raw.lines().filter(|l| !l.starts_with('#')).collect();
-            push_section(&mut sections, "go vet", &filtered.join("\n"));
-        }
-    }
-
-    if !rs.is_empty()
-        && let Some(rustfmt) = resolve_bin(&repo_root, "rustfmt", false)
-    {
-        let rustfmt_errors: Vec<String> = rs
-            .iter()
-            .filter(|f| has_cargo_manifest_for_file(&repo_root, Path::new(f)))
-            .filter_map(|f| format_rust_file(&rustfmt, &repo_root, f).err())
-            .collect();
-        if !rustfmt_errors.is_empty() {
-            push_section(&mut sections, "rustfmt", &rustfmt_errors.join("\n"));
-        }
-    }
-
-    let mut code_files = Vec::new();
-    code_files.extend(py);
-    code_files.extend(js);
-    code_files.extend(go);
-    code_files.extend(rs);
-
-    if !code_files.is_empty() {
-        let seen_file = cache_trusted.then(|| cache_dir.join(format!("{repo_key}.supp")));
-        let new_supps = find_new_suppressions(
-            &repo_root,
-            &code_files,
-            &untracked_set,
-            seen_file.as_deref(),
-        );
-        if !new_supps.is_empty() {
-            push_section(
-                &mut sections,
-                "new error suppressions",
-                &new_supps.join("\n"),
-            );
-        }
-    }
-
-    if cache_trusted && sections.is_empty() {
-        let post_state = compute_state_fingerprint(&repo_root, &changed_files);
-        let _ = write_private_file_atomic(&cache_dir, &state_file, post_state.as_bytes());
-    }
-
-    if sections.is_empty() {
-        return emit_stop(agent, None);
-    }
-
-    let mut report = sections.join("\n");
-    let lines: Vec<&str> = report.lines().collect();
-    if lines.len() > 80 {
-        report = format!(
-            "{}\n... ({} more lines cut)",
-            lines[..80].join("\n"),
-            lines.len() - 80
-        );
-    }
-
-    let reason = format!(
-        "Stop-hook check: formatters and lint auto-fixes were already applied. These issues remain in files changed in this repo:\n\n{report}\n\nFix the ones your changes caused. Don't silence them with suppression comments (type: ignore, noqa, eslint-disable, @ts-ignore, nolint, ...); if one is truly needed, keep it and tell the user why. If an issue was already there and is unrelated to your task, say so briefly instead of fixing it."
+    let plan = checks::plan(&root, &changes.files, report.fix);
+    let cache = default_cache_dir();
+    let dir = cache.join("stop");
+    let key = fnv1a_hex(
+        format!(
+            "{root:?}:{agent:?}:{:?}:{:?}",
+            payload.get("session_id").or(payload.get("conversationId")),
+            payload.get("agent_id")
+        )
+        .as_bytes(),
     );
-    emit_stop(agent, Some(&reason))
+    let state = dir.join(format!("{key}.state"));
+    let fix = report.fix;
+    let fingerprint = || checks::fingerprint(&root, &changes, &plan, fix);
+    let before = fingerprint();
+    let private = ensure_private_dir(&cache) && ensure_private_dir(&dir);
+    if private
+        && let Some(ref value) = before
+        && is_private_owned_file(&state)
+        && fs::read_to_string(&state).is_ok_and(|s| s == *value)
+    {
+        return Ok("cached");
+    }
+    for tool in &plan {
+        let start = Instant::now();
+        report.record(tool.name, start, tool.run(&root, fix));
+    }
+    let start = Instant::now();
+    report.record(
+        "new error suppressions",
+        start,
+        suppressions::check(&root, &changes),
+    );
+    if plan.iter().any(|tool| tool.bin.is_none()) {
+        return Ok("unavailable");
+    }
+    if !report.issues.is_empty() {
+        return Ok("failed");
+    }
+    if private
+        && let Some(ref value) = before
+        && fingerprint() == before
+    {
+        write_private_file_atomic(&dir, &state, value.as_bytes());
+    }
+    Ok("passed")
+}
+
+struct Changes {
+    files: Vec<String>,
+    untracked: HashSet<String>,
+    deleted: Vec<String>,
+    head: Option<String>,
+}
+
+fn git(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root).args([
+        "--no-optional-locks",
+        "--literal-pathspecs",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.quotePath=false",
+    ]);
+    cmd
+}
+
+fn changes(root: &Path, rules: &UserRules, scope: Option<&Scope>) -> Result<Changes, String> {
+    let out = git(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "--no-renames",
+            "-z",
+            "--untracked-files=all",
+        ])
+        .output()
+        .map_err(|e| format!("git status: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git status failed ({})", out.status));
+    }
+    let mut changes = Changes {
+        files: vec![],
+        deleted: vec![],
+        untracked: HashSet::new(),
+        head: None,
+    };
+    for raw in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let path = std::str::from_utf8(raw.get(3..).ok_or("Invalid git status")?)
+            .map_err(|_| "Non-UTF8 path in git status")?;
+        if path.starts_with(".claude/")
+            || checks::language(path).is_none()
+            || (raw.starts_with(b"??") && is_dependency_or_build_path(path))
+            || check_protected_path(path, Some(root), rules).is_some()
+        {
+            continue;
+        }
+        if raw[..2].contains(&b'D') {
+            changes.deleted.push(path.to_owned());
+            continue;
+        }
+        if scope.is_some_and(|s| !s.owned_files.contains(path)) {
+            continue;
+        }
+        let full = root.join(path);
+        let meta = fs::symlink_metadata(&full).map_err(|e| format!("{path}: {e}"))?;
+        if !meta.is_file() || full.canonicalize().ok().as_ref() != Some(&full) {
+            continue;
+        }
+        if scope.is_some_and(|s| s.isolated) && meta.nlink() != 1 {
+            return Err(format!("Refusing to format hard-linked file {path}"));
+        }
+        if raw.starts_with(b"??") {
+            changes.untracked.insert(path.to_owned());
+        }
+        changes.files.push(path.to_owned());
+    }
+    if !changes.files.is_empty() {
+        let head = git(root)
+            .args(["rev-parse", "-q", "--verify", "HEAD"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        match head.status.code() {
+            Some(0) => changes.head = Some(String::from_utf8_lossy(&head.stdout).trim().into()),
+            Some(1) => {}
+            _ => return Err("Cannot determine HEAD".into()),
+        }
+    }
+    Ok(changes)
 }
 
 fn emit_stop(agent: Agent, block_reason: Option<&str>) -> i32 {
@@ -293,97 +307,6 @@ fn emit_stop(agent: Agent, block_reason: Option<&str>) -> i32 {
     0
 }
 
-fn format_rust_file(rustfmt: &Path, repo_root: &Path, rel_file: &str) -> Result<(), String> {
-    let full_path = repo_root.join(rel_file);
-    let is_regular_file = fs::symlink_metadata(&full_path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false);
-    if !is_regular_file {
-        return Ok(());
-    }
-    let original = fs::read(&full_path).map_err(|e| format!("{rel_file}: {e}"))?;
-
-    let mut cmd = Command::new(rustfmt);
-    if let Some(edition) = detect_cargo_edition_for_file(repo_root, Path::new(rel_file)) {
-        cmd.args(["--edition", &edition]);
-    }
-    let mut child = cmd
-        .current_dir(full_path.parent().unwrap_or(repo_root))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{rel_file}: failed to launch rustfmt: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&original);
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("{rel_file}: rustfmt wait failed: {e}"))?;
-    if !out.status.success() {
-        let msg = combined_output(&out).replace("<stdin>", rel_file);
-        return Err(if msg.is_empty() {
-            format!("{rel_file}: rustfmt failed")
-        } else {
-            msg
-        });
-    }
-    if out.stdout != original {
-        fs::write(&full_path, &out.stdout)
-            .map_err(|e| format!("{rel_file}: failed to save formatted file: {e}"))?;
-    }
-    Ok(())
-}
-
-fn has_cargo_manifest_for_file(repo_root: &Path, rel_file: &Path) -> bool {
-    let mut dir = repo_root.join(rel_file);
-    dir.pop();
-    loop {
-        if dir.join("Cargo.toml").is_file() {
-            return true;
-        }
-        if dir == repo_root || !dir.pop() {
-            break;
-        }
-    }
-    repo_root.join("Cargo.toml").is_file()
-}
-
-fn detect_cargo_edition_for_file(repo_root: &Path, rel_file: &Path) -> Option<String> {
-    let mut dir = repo_root.join(rel_file);
-    dir.pop();
-    loop {
-        let candidate = dir.join("Cargo.toml");
-        if candidate.is_file()
-            && let Some(ed) = parse_cargo_edition(&candidate)
-        {
-            return Some(ed);
-        }
-        if dir == repo_root || !dir.pop() {
-            break;
-        }
-    }
-    parse_cargo_edition(&repo_root.join("Cargo.toml"))
-}
-
-fn parse_cargo_edition(cargo_toml: &Path) -> Option<String> {
-    let raw = fs::read_to_string(cargo_toml).ok()?;
-    for line in raw.lines() {
-        let no_comment = line.split('#').next().unwrap_or("").trim();
-        let Some((key, val)) = no_comment.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "edition" {
-            continue;
-        }
-        let unquoted = val.trim().trim_matches('"').trim_matches('\'');
-        if matches!(unquoted, "2015" | "2018" | "2021" | "2024") {
-            return Some(unquoted.to_string());
-        }
-    }
-    None
-}
-
 const DEPENDENCY_OR_BUILD_DIRS: &[&str] = &[
     "node_modules",
     ".venv",
@@ -403,365 +326,6 @@ fn is_dependency_or_build_path(path: &str) -> bool {
             .to_str()
             .is_some_and(|name| DEPENDENCY_OR_BUILD_DIRS.contains(&name))
     })
-}
-
-fn list_changed_files(repo_root: &Path) -> (Vec<String>, HashSet<String>) {
-    let Ok(out) = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.quotePath=false",
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-        ])
-        .current_dir(repo_root)
-        .output()
-    else {
-        return (Vec::new(), HashSet::new());
-    };
-    if !out.status.success() {
-        return (Vec::new(), HashSet::new());
-    }
-
-    let mut files = Vec::new();
-    let mut untracked = HashSet::new();
-    let mut entries = out.stdout.split(|&b| b == 0).peekable();
-
-    while let Some(raw) = entries.next() {
-        if raw.len() < 4 {
-            continue;
-        }
-        let x = raw[0] as char;
-        let y = raw[1] as char;
-        let path_bytes = &raw[3..];
-        if matches!(x, 'R' | 'C') {
-            let _ = entries.next();
-        }
-        if x == 'D' || y == 'D' {
-            continue;
-        }
-        let path = String::from_utf8_lossy(path_bytes).into_owned();
-        if path.starts_with(".claude/") || path == ".claude" {
-            continue;
-        }
-        if x == '?' && y == '?' {
-            if is_dependency_or_build_path(&path) {
-                continue;
-            }
-            untracked.insert(path.clone());
-        }
-        files.push(path);
-    }
-
-    files.sort();
-    files.dedup();
-    (files, untracked)
-}
-
-fn compute_state_fingerprint(repo_root: &Path, files: &[String]) -> String {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for f in files {
-        fnv1a_update(&mut h, f.as_bytes());
-        fnv1a_update(&mut h, b"\0");
-        if let Ok(meta) = fs::metadata(repo_root.join(f)) {
-            fnv1a_update(&mut h, &meta.len().to_le_bytes());
-            if let Ok(mtime) = meta.modified()
-                && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-            {
-                fnv1a_update(&mut h, &dur.as_nanos().to_le_bytes());
-            }
-        }
-    }
-    format!("{h:016x}")
-}
-
-fn find_new_suppressions(
-    repo_root: &Path,
-    code_files: &[String],
-    untracked: &HashSet<String>,
-    seen_file: Option<&Path>,
-) -> Vec<String> {
-    let seen: HashSet<String> = seen_file
-        .filter(|p| is_private_owned_file(p))
-        .and_then(|p| fs::read_to_string(p).ok())
-        .unwrap_or_default()
-        .lines()
-        .map(ToOwned::to_owned)
-        .collect();
-
-    let mut candidates = Vec::new();
-
-    let has_head = Command::new("git")
-        .args([
-            "-c",
-            "core.fsmonitor=false",
-            "rev-parse",
-            "-q",
-            "--verify",
-            "HEAD",
-        ])
-        .current_dir(repo_root)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if has_head {
-        let tracked: Vec<&String> = code_files
-            .iter()
-            .filter(|f| !untracked.contains(*f))
-            .collect();
-        if !tracked.is_empty()
-            && let Ok(out) = Command::new("git")
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.quotePath=false",
-                    "-c",
-                    "diff.noprefix=false",
-                    "-c",
-                    "diff.mnemonicPrefix=false",
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "-U0",
-                    "HEAD",
-                    "--",
-                ])
-                .args(&tracked)
-                .current_dir(repo_root)
-                .output()
-        {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let mut cur_file = String::new();
-            for line in text.lines() {
-                if let Some(rest) = line.strip_prefix("+++ b/") {
-                    cur_file = rest.trim_end_matches('\t').to_string();
-                } else if let Some(added) = line.strip_prefix('+')
-                    && !added.starts_with("++")
-                    && has_suppression(&cur_file, added)
-                {
-                    candidates.push(format!("{cur_file}: {added}"));
-                }
-            }
-        }
-    }
-
-    for f in code_files {
-        if has_head && !untracked.contains(f) {
-            continue;
-        }
-        if let Ok(content) = fs::read_to_string(repo_root.join(f)) {
-            for line in content.lines() {
-                if has_suppression(f, line) {
-                    candidates.push(format!("{f}: {line}"));
-                }
-            }
-        }
-    }
-
-    let mut fresh = Vec::new();
-    let mut newly_seen = HashSet::new();
-    for item in candidates {
-        if !seen.contains(&item) && newly_seen.insert(item.clone()) {
-            fresh.push(item);
-        }
-    }
-
-    if !fresh.is_empty()
-        && let Some(sf) = seen_file
-    {
-        let refs: Vec<&str> = fresh.iter().map(String::as_str).collect();
-        let _ = append_private_file(sf, &refs);
-    }
-    fresh
-}
-
-fn find_comment_outside_strings(line: &str, python_style: bool) -> Option<&str> {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-
-    while i < len {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\'
-                && i + 1 < len
-                && let Some(ch) = line[i + 1..].chars().next()
-            {
-                i += 1 + ch.len_utf8();
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            if let Some(ch) = line[i..].chars().next() {
-                i += ch.len_utf8();
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        if matches!(b, b'\'' | b'"') || (!python_style && b == b'`') {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-
-        if python_style && b == b'#' {
-            return Some(&line[i + 1..]);
-        }
-        if !python_style && b == b'/' && matches!(bytes.get(i + 1), Some(b'/' | b'*')) {
-            return Some(&line[i + 2..]);
-        }
-
-        if let Some(ch) = line[i..].chars().next() {
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
-    }
-    None
-}
-
-pub fn has_suppression(file_path: &str, line: &str) -> bool {
-    let ext = Path::new(file_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("");
-
-    if ext == "rs" {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(") {
-            return true;
-        }
-    }
-
-    let comment_tail = match ext {
-        "py" | "pyi" => find_comment_outside_strings(line, true),
-        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "go" | "rs" => {
-            find_comment_outside_strings(line, false)
-        }
-        _ => None,
-    };
-
-    let Some(comment) = comment_tail else {
-        return false;
-    };
-
-    for tok in [
-        "noqa",
-        "eslint-disable",
-        "@ts-ignore",
-        "@ts-nocheck",
-        "@ts-expect-error",
-        "biome-ignore",
-        "nolint",
-        "nosec",
-    ] {
-        if contains_word(comment, tok) {
-            return true;
-        }
-    }
-
-    for prefix in ["type:", "ty:", "pyright:"] {
-        for (idx, _) in comment.match_indices(prefix) {
-            if idx > 0 {
-                let prev = comment.as_bytes()[idx - 1];
-                if prev.is_ascii_alphanumeric() || prev == b'_' {
-                    continue;
-                }
-            }
-            if comment[idx + prefix.len()..]
-                .trim_start_matches(' ')
-                .starts_with("ignore")
-            {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn contains_word(haystack: &str, needle: &str) -> bool {
-    for (idx, _) in haystack.match_indices(needle) {
-        let before_ok = idx == 0 || {
-            let b = haystack.as_bytes()[idx - 1];
-            !(b.is_ascii_alphanumeric() || b == b'_')
-        };
-        let after_idx = idx + needle.len();
-        let after_ok = after_idx == haystack.len() || {
-            let b = haystack.as_bytes()[after_idx];
-            !(b.is_ascii_alphanumeric() || b == b'_')
-        };
-        if before_ok && after_ok {
-            return true;
-        }
-    }
-    false
-}
-
-fn resolve_bin(repo_root: &Path, name: &str, allow_repo_local: bool) -> Option<PathBuf> {
-    if allow_repo_local {
-        for rel in [".venv/bin", "node_modules/.bin"] {
-            let candidate = repo_root.join(rel).join(name);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn has_file_prefix(dir: &Path, prefix: &str) -> bool {
-    fs::read_dir(dir)
-        .ok()
-        .map(|entries| {
-            entries.flatten().any(|e| {
-                e.file_name()
-                    .to_str()
-                    .map(|n| n.starts_with(prefix))
-                    .unwrap_or(false)
-            })
-        })
-        .unwrap_or(false)
-}
-
-fn file_contains(path: &Path, needle: &str) -> bool {
-    fs::read_to_string(path)
-        .map(|s| s.contains(needle))
-        .unwrap_or(false)
-}
-
-fn combined_output(out: &std::process::Output) -> String {
-    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err = String::from_utf8_lossy(&out.stderr);
-    if !err.is_empty() {
-        if !s.is_empty() && !s.ends_with('\n') {
-            s.push('\n');
-        }
-        s.push_str(&err);
-    }
-    s.trim().to_string()
-}
-
-fn push_section(sections: &mut Vec<String>, title: &str, body: &str) {
-    let trimmed = body.trim();
-    if !trimmed.is_empty() {
-        sections.push(format!("## {title}\n{trimmed}"));
-    }
 }
 
 #[cfg(test)]
@@ -791,94 +355,5 @@ mod tests {
                 "expected check: {checked}"
             );
         }
-    }
-
-    #[test]
-    fn detects_error_suppression_comments_without_false_positives() {
-        for (file, hit) in [
-            ("a.py", "x = foo()  # type: ignore[arg-type]"),
-            ("a.py", "d = {'type:x': 1}  # type: ignore"),
-            ("a.py", "x = foo()  # ty: ignore"),
-            ("a.py", "x = foo()  # pyright: ignore"),
-            ("a.py", "x = foo()  # noqa: E501"),
-            ("a.ts", "// eslint-disable-next-line"),
-            ("a.ts", "// @ts-expect-error legacy"),
-            ("a.rs", "#[allow(dead_code)]"),
-            ("a.rs", "#![allow(unused)]"),
-            ("a.go", "//nolint:errcheck"),
-        ] {
-            assert!(
-                has_suppression(file, hit),
-                "expected suppression hit: {file}: {hit}"
-            );
-        }
-
-        for (file, clean) in [
-            (
-                "a.ts",
-                "const obj = { property: ignoreCase, empty: ignoreEmpty };",
-            ),
-            ("a.ts", "const url = \"https://example.test/noqa\";"),
-            (
-                "a.ts",
-                "const url2 = `https://example.test/eslint-disable`;",
-            ),
-            ("a.py", "msg = 'https://example.test/#noqa'"),
-            (
-                "a.rs",
-                "const LITERALS: &[&str] = &[\"noqa\", \"nolint\", \"#[allow(\"];",
-            ),
-            ("a.py", "msg = 'noqa is not a comment here'"),
-            ("a.rs", "let allow_list = vec![1, 2];"),
-        ] {
-            assert!(
-                !has_suppression(file, clean),
-                "unexpected false positive: {file}: {clean}"
-            );
-        }
-    }
-
-    #[test]
-    fn parses_cargo_edition_with_comments_and_other_edition_keys() {
-        let dir = std::env::temp_dir().join(format!("agent-hook-ed-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let toml = dir.join("Cargo.toml");
-        fs::write(
-            &toml,
-            "[package]\n# edition-notes\nedition-notes = \"foo\"\nedition = \"2024\" # latest\n",
-        )
-        .unwrap();
-        assert_eq!(parse_cargo_edition(&toml), Some("2024".into()));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn detects_nested_cargo_manifest_without_root_manifest() {
-        let dir = std::env::temp_dir().join(format!("agent-hook-nested-rs-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(dir.join("services/api/src")).unwrap();
-        fs::create_dir_all(dir.join("misc")).unwrap();
-        fs::write(
-            dir.join("services/api/Cargo.toml"),
-            "[package]\nname = \"api\"\nedition = \"2024\"\n",
-        )
-        .unwrap();
-        fs::write(dir.join("services/api/src/main.rs"), "fn main() {}\n").unwrap();
-        fs::write(dir.join("misc/stray.rs"), "fn stray() {}\n").unwrap();
-
-        assert!(has_cargo_manifest_for_file(
-            &dir,
-            Path::new("services/api/src/main.rs")
-        ));
-        assert_eq!(
-            detect_cargo_edition_for_file(&dir, Path::new("services/api/src/main.rs")),
-            Some("2024".into())
-        );
-        assert!(!has_cargo_manifest_for_file(
-            &dir,
-            Path::new("misc/stray.rs")
-        ));
-        let _ = fs::remove_dir_all(&dir);
     }
 }

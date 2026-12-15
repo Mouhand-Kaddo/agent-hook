@@ -1,6 +1,6 @@
 # agent-hook
 
-One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **OpenCode** and **Pi**. About 0.5 ms per call.
+One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **OpenCode** and **Pi**. The pre-tool check takes about 0.5 ms when launched directly.
 
 ## Subcommands
 
@@ -10,8 +10,10 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
   - Denies reading or writing `.env` files and private keys, and writing API keys into files. `.env.*.example` templates and public certificates stay readable.
   - Logs each decision to the `audit_log` path in `rules.json`.
 - `stop-check` runs when the agent finishes a turn, only in repos under `trusted_roots`.
-  - Formats and lint-fixes the files changed in the repo (ruff, biome or prettier + eslint, gofmt + go vet, rustfmt), using the tools the repo is configured for.
-  - Sends remaining errors and newly added suppression comments back to the agent.
+  - Checks changed files read-only by default using the configured Ruff, Biome, Prettier, ESLint, gofmt, go vet and rustfmt tools. A clean checkout has no files to check. Run the project's verification task before handoff.
+  - A launcher that knows file ownership can include `"agent_hook": {"owned_files": ["src/main.rs"]}` in the Stop payload. Use exact repo-relative paths. Only add `"isolated": true` inside that object when the worker has exclusive use of the checkout and files. This enables fixes on the listed dirty files. The stock adapters supply no scope and perform no fixes. Go vet checks the containing package.
+  - Reports failed or missing tools and added suppressions. Only successful checks with stable inputs are cached. The recursion guard skips the immediate follow-up.
+  - Records Stop outcomes, file count, mode and check timings in microseconds in the configured audit log. Stop records omit paths, file contents and diagnostics.
   - Skips untracked dependency and build folders (`node_modules`, `.venv`, `target`, `dist`, `build`).
 - `statusline` prints the Claude Code status line.
 
@@ -20,6 +22,7 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
 ```bash
 cargo test
 cargo build --release
+python3 test_stop.py
 python3 bench_eval.py
 ```
 

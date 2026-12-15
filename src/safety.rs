@@ -552,7 +552,11 @@ fn is_block_device(path: &str) -> bool {
         || path.starts_with("/dev/mmcblk")
 }
 
-fn check_protected_path(path: &str, cwd: Option<&Path>, rules: &UserRules) -> Option<String> {
+pub(crate) fn check_protected_path(
+    path: &str,
+    cwd: Option<&Path>,
+    rules: &UserRules,
+) -> Option<String> {
     if let Some(reason) = check_single_path_spelling(path, rules) {
         return Some(reason);
     }
@@ -730,7 +734,7 @@ fn redacted_command_name(cmd: Option<&str>) -> Option<String> {
     None
 }
 
-fn append_audit_line(log_path: &str, line: serde_json::Value) {
+pub(crate) fn append_audit_line(log_path: &str, line: serde_json::Value) {
     let expanded = expand_tilde(log_path);
     let encoded = line.to_string();
     let _ = append_private_file(&expanded, &[encoded.as_str()]);
