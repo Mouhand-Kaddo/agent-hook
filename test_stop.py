@@ -60,7 +60,7 @@ class StopCheck(unittest.TestCase):
         self.assertGreaterEqual(event["duration_us"], 0)
         self.assertEqual(event["outcome"], outcome, result.stdout)
         self.assertNotIn("old.py", json.dumps(event))
-        if outcome in {"failed", "error", "unavailable"}:
+        if outcome in {"failed", "error"}:
             message = json.loads(result.stdout)
             self.assertEqual(message["decision"], "block")
             return message["reason"]
@@ -99,7 +99,7 @@ class StopCheck(unittest.TestCase):
         tools.mkdir(parents=True)
         (tools / "git").symlink_to("/usr/bin/git")
         self.env["PATH"] = str(tools)
-        self.assertIn("unavailable", self.stop("unavailable"))
+        self.stop("unavailable")
         ruff = tools / "ruff"
         ruff.symlink_to("/usr/bin/false")
         self.assertIn("failed", self.stop("failed"))

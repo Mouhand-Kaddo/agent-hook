@@ -98,7 +98,7 @@ pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
         excerpt.push_str("\n…");
     }
     let reason = format!(
-        "Stop-hook check: fix issues caused by your changes. Leave unrelated work alone. Report unavailable checks and justify any new suppressions.\n\n{excerpt}"
+        "Stop-hook check: fix issues caused by your changes. Leave unrelated work alone. Justify any new suppressions.\n\n{excerpt}"
     );
     emit_stop(agent, Some(&reason))
 }
@@ -176,7 +176,7 @@ fn check(
     {
         return Ok("cached");
     }
-    for tool in &plan {
+    for tool in plan.iter().filter(|tool| tool.bin.is_some()) {
         let start = Instant::now();
         report.record(tool.name, start, tool.run(&root, fix));
     }
@@ -186,11 +186,11 @@ fn check(
         start,
         suppressions::check(&root, &changes),
     );
-    if plan.iter().any(|tool| tool.bin.is_none()) {
-        return Ok("unavailable");
-    }
     if !report.issues.is_empty() {
         return Ok("failed");
+    }
+    if plan.iter().any(|tool| tool.bin.is_none()) {
+        return Ok("unavailable");
     }
     if private
         && let Some(ref value) = before

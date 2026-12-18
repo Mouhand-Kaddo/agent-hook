@@ -12,7 +12,7 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
 - `stop-check` runs when the agent finishes a turn, only in repos under `trusted_roots`.
   - Checks changed files read-only by default using the configured Ruff, Biome, Prettier, ESLint, gofmt, go vet and rustfmt tools. A clean checkout has no files to check. Run the project's verification task before handoff.
   - A launcher that knows file ownership can include `"agent_hook": {"owned_files": ["src/main.rs"]}` in the Stop payload. Use exact repo-relative paths. Only add `"isolated": true` inside that object when the worker has exclusive use of the checkout and files. This enables fixes on the listed dirty files. The stock adapters supply no scope and perform no fixes. Go vet checks the containing package.
-  - Reports failed or missing tools and added suppressions. Only successful checks with stable inputs are cached. The recursion guard skips the immediate follow-up.
+  - Reports failed checks and added suppressions. A tool that is not installed is skipped and recorded as `unavailable` in the audit log, without blocking: the agent cannot fix it. Only successful checks with stable inputs are cached. The recursion guard skips the immediate follow-up.
   - Records Stop outcomes, file count, mode and check timings in microseconds in the configured audit log. Stop records omit paths, file contents and diagnostics.
   - Skips untracked dependency and build folders (`node_modules`, `.venv`, `target`, `dist`, `build`).
 - `statusline` prints the Claude Code status line.
