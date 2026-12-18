@@ -766,6 +766,8 @@ fn redacted_decision_detail(reason: &str) -> &'static str {
         "destructive_disk"
     } else if reason.contains("Piping remote download") {
         "remote_shell_pipe"
+    } else if reason.contains("foreground `sleep") {
+        "foreground_wait"
     } else if reason.contains("nesting exceeded") {
         "nesting_depth_exceeded"
     } else if reason.contains("publish") {

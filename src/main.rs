@@ -4,6 +4,7 @@ mod self_match;
 mod shell;
 mod statusline;
 mod stop_check;
+mod wait;
 mod workspace;
 
 use adapter::{Agent, Decision, emit_pre_tool, normalize_event, read_stdin_json_strict};
@@ -12,6 +13,7 @@ use statusline::run_statusline;
 use std::path::PathBuf;
 use std::process;
 use stop_check::run_stop_check;
+use wait::check_foreground_wait;
 
 fn print_usage() {
     eprintln!(
@@ -88,7 +90,8 @@ fn main() {
             let (event, decision) = match read_stdin_json_strict() {
                 Ok(payload) => {
                     let event = normalize_event(agent, "PreToolUse", &payload);
-                    let decision = evaluate_pre_tool(&event, &rules);
+                    let decision = check_foreground_wait(&event)
+                        .unwrap_or_else(|| evaluate_pre_tool(&event, &rules));
                     (event, decision)
                 }
                 Err(err_msg) => (

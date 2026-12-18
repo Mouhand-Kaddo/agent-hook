@@ -8,6 +8,7 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
   - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`).
   - Denies `rm -rf` on `/`, `~` and system directories, disk formatting, `dd` to block devices, `git push --force` to main/master, `git reset --hard`, `git clean -fd`, and a download piped into an interpreter that executes stdin (`curl … | bash`). A download piped into a program that only parses it (`curl … | python3 -c …`) is allowed.
   - Denies reading or writing `.env` files and private keys, and writing API keys into files. `.env.*.example` templates and public certificates stay readable.
+  - Denies Claude Code's main agent a foreground `sleep` of 30 s or more at the start of a command (`sleep 240; cat out`). Claude is woken when a background task exits, so it should end its turn instead. Background runs, subagents and the other agents are exempt.
   - Logs each decision to the `audit_log` path in `rules.json`.
 - `stop-check` runs when the agent finishes a turn, only in repos under `trusted_roots`.
   - Checks changed files read-only by default using the configured Ruff, Biome, Prettier, ESLint, gofmt, go vet and rustfmt tools. A clean checkout has no files to check. Run the project's verification task before handoff.

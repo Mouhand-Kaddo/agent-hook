@@ -53,6 +53,7 @@ pub struct HookEvent {
     pub content: Option<String>,
     pub cwd: Option<String>,
     pub session_id: Option<String>,
+    pub subagent: bool,
     pub raw_tool_input: Option<Map<String, Value>>,
 }
 
@@ -220,6 +221,7 @@ fn normalize_antigravity(default_event: &str, payload: &Value) -> HookEvent {
         content,
         cwd,
         session_id,
+        subagent: false,
         raw_tool_input: args.and_then(Value::as_object).cloned(),
     }
 }
@@ -367,6 +369,10 @@ fn normalize_snake_case(agent: Agent, default_event: &str, payload: &Value) -> H
         content,
         cwd,
         session_id,
+        subagent: payload
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty()),
         raw_tool_input: input.and_then(Value::as_object).cloned(),
     }
 }
