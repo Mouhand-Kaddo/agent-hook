@@ -16,6 +16,9 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
   - Reports failed checks and added suppressions. A tool that is not installed is skipped and recorded as `unavailable` in the audit log, without blocking: the agent cannot fix it. Only successful checks with stable inputs are cached. The recursion guard skips the immediate follow-up.
   - Records Stop outcomes, file count, mode and check timings in microseconds in the configured audit log. Stop records omit paths, file contents and diagnostics.
   - Skips untracked dependency and build folders (`node_modules`, `.venv`, `target`, `dist`, `build`).
+- `context-left` tells Claude how much context it has left after each batch of tool calls (`PostToolBatch`, Claude Code 2.1.345 or later).
+  - Counts down to the auto-compact window from `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or the user settings, or to the model's context window when neither is set or the model's is smaller.
+  - Reads usage from the last recorded reply, so it leaves out the newest tool results. Subagents get their own count. Prints nothing until a reply is recorded, including right after a compaction.
 - `statusline` prints the Claude Code status line.
 
 ## Build and test

@@ -1,4 +1,5 @@
 mod adapter;
+mod context_left;
 mod safety;
 mod self_match;
 mod shell;
@@ -8,6 +9,7 @@ mod wait;
 mod workspace;
 
 use adapter::{Agent, Decision, emit_pre_tool, normalize_event, read_stdin_json_strict};
+use context_left::run_context_left;
 use safety::{UserRules, evaluate_pre_tool, record_pre_tool_audit};
 use statusline::run_statusline;
 use std::path::PathBuf;
@@ -22,6 +24,7 @@ fn print_usage() {
          USAGE:\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\n\
+           agent-hook context-left\n\
            agent-hook statusline\n"
     );
 }
@@ -106,6 +109,7 @@ fn main() {
             let rules = load_rules_or_exit(config_path.as_deref());
             run_stop_check(agent, &rules)
         }
+        "context-left" => run_context_left(),
         "statusline" => run_statusline(),
         other => {
             eprintln!("agent-hook: unknown subcommand '{other}'");
