@@ -1,4 +1,5 @@
 mod adapter;
+mod commit_credit;
 mod context_left;
 mod safety;
 mod self_match;
@@ -9,6 +10,7 @@ mod wait;
 mod workspace;
 
 use adapter::{Agent, Decision, emit_pre_tool, normalize_event, read_stdin_json_strict};
+use commit_credit::check_commit_credit;
 use context_left::run_context_left;
 use safety::{UserRules, evaluate_pre_tool, record_pre_tool_audit};
 use statusline::run_statusline;
@@ -94,6 +96,7 @@ fn main() {
                 Ok(payload) => {
                     let event = normalize_event(agent, "PreToolUse", &payload);
                     let decision = check_foreground_wait(&event)
+                        .or_else(|| check_commit_credit(&event))
                         .unwrap_or_else(|| evaluate_pre_tool(&event, &rules));
                     (event, decision)
                 }

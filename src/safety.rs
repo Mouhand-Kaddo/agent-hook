@@ -757,6 +757,8 @@ fn redacted_decision_detail(reason: &str) -> &'static str {
         "custom_rule"
     } else if reason.contains("pkill -f") {
         "self_match_unrewritable"
+    } else if reason.contains("credits an AI agent") {
+        "commit_credit"
     } else if reason.contains("git ") || reason.contains("Force-push") {
         "git_safety"
     } else if reason.contains("recursive rm") {
