@@ -1,6 +1,7 @@
 mod adapter;
 mod commit_credit;
 mod context_left;
+mod issues;
 mod remote_code;
 mod removal;
 mod safety;
@@ -15,6 +16,7 @@ mod workspace;
 use adapter::{Agent, Decision, emit_pre_tool, normalize_event, read_stdin_json_strict};
 use commit_credit::check_commit_credit;
 use context_left::run_context_left;
+use issues::run_issue;
 use safety::{UserRules, evaluate_pre_tool, record_pre_tool_audit};
 use statusline::run_statusline;
 use std::path::PathBuf;
@@ -30,6 +32,7 @@ fn print_usage() {
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\n\
            agent-hook context-left\n\
+           agent-hook issue add|list|show|close\n\
            agent-hook statusline\n"
     );
 }
@@ -116,6 +119,7 @@ fn main() {
             run_stop_check(agent, &rules)
         }
         "context-left" => run_context_left(),
+        "issue" => run_issue(&args[idx + 1..]),
         "statusline" => run_statusline(),
         other => {
             eprintln!("agent-hook: unknown subcommand '{other}'");

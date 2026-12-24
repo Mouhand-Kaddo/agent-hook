@@ -22,6 +22,11 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
 - `context-left` tells Claude how much context it has left after each batch of tool calls (`PostToolBatch`, Claude Code 2.1.345 or later).
   - Counts down to the auto-compact window from `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or the user settings, or to the model's context window when neither is set or the model's is smaller.
   - Reads usage from the last recorded reply, so it leaves out the newest tool results. Subagents get their own count. Prints nothing until a reply is recorded, including right after a compaction.
+- `issue` stores complaints that agents file about what slowed them down, for you to review and fix later.
+  - `issue add` reads `title:`, `happened:`, `reproduce:` and `cost:` from stdin. All four are required, and a report containing an API key is refused.
+  - `issue list [--all]`, `issue show ID` and `issue close ID [NOTE]` are for the review.
+  - Each issue is a JSON file in `~/.local/share/agent-hook/issues` (`$XDG_DATA_HOME` is respected) with the repo and commit it came from. Issues filed in a worktree name the main checkout. Each machine keeps its own.
+  - Agents file issues because their instructions say so; no hook forces it.
 - `statusline` prints the Claude Code status line.
 
 ## Limits
@@ -34,6 +39,7 @@ This is a safety net for an agent's mistakes, not a sandbox. It reads the comman
 cargo test
 cargo build --release
 python3 test_stop.py
+python3 test_issues.py
 python3 bench_eval.py
 ```
 
