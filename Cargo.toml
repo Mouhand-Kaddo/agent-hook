@@ -2,6 +2,7 @@
 name = "agent-hook"
 version = "0.2.0"
 edition = "2024"
+license = "MIT"
 description = "Cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi): pre-tool safety guard with pkill/pgrep self-match rewrite, stop-time format and lint check, statusline."
 
 [dependencies]

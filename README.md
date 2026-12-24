@@ -6,8 +6,10 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
 
 - `pre-tool` checks a tool call before it runs.
   - Rewrites `pkill -f` / `pgrep -f` patterns so they cannot match the calling shell (`manage.py` becomes `[m]anage.py`).
-  - Denies `rm -rf` on `/`, `~` and system directories, disk formatting, `dd` to block devices, `git push --force` to main/master, `git reset --hard`, `git clean -fd`, and a download piped into an interpreter that executes stdin (`curl … | bash`). A download piped into a program that only parses it (`curl … | python3 -c …`) is allowed.
-  - Denies reading or writing `.env` files and private keys, and writing API keys into files. `.env.*.example` templates and public certificates stay readable.
+  - Denies recursive deletes (`rm -r`, or `find` with `-delete` or `-exec rm`) of system directories, the home directory, the whole working directory and `trusted_roots`. Asks before one removes any other visible top-level folder in the home directory. A `find` narrowed by a test such as `-name` is allowed.
+  - Denies disk formatting, `dd` to block devices, and git commands that lose work: `git push --force` to main/master or deleting them, `git reset --hard`, `git clean -f`, and `git checkout` or `git restore` of the whole tree.
+  - Denies running a download unread: `curl … | bash`, `bash <(curl …)`, `bash -c "$(curl …)"`. A download piped into a program that only parses it (`curl … | python3 -c …`) is allowed.
+  - Denies the agent's file tools, and common commands such as `cat`, `grep`, `sed`, `cp`, `curl -d @file` and `git add`, access to `.env` files and private keys. Denies writing API keys into files. `.env.*.example` templates and public certificates stay readable, and so does loading a file without showing it (`source .env`, `--env-file .env`).
   - Denies Claude Code's main agent a foreground `sleep` of 30 s or more at the start of a command (`sleep 240; cat out`). Claude is woken when a background task exits, so it should end its turn instead. Background runs, subagents and the other agents are exempt.
   - Denies a `git commit`, `git commit-tree` or `git merge` whose message credits an AI agent (`Co-Authored-By: Claude …`, `Claude-Session:`, `Generated with Claude Code`), typed inline or in the file given to `-F`. Pull request bodies are left alone. It reads the command only, so a script that commits on its own is not seen.
   - Logs each decision to the `audit_log` path in `rules.json`.
@@ -21,6 +23,10 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
   - Counts down to the auto-compact window from `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or the user settings, or to the model's context window when neither is set or the model's is smaller.
   - Reads usage from the last recorded reply, so it leaves out the newest tool results. Subagents get their own count. Prints nothing until a reply is recorded, including right after a compaction.
 - `statusline` prints the Claude Code status line.
+
+## Limits
+
+This is a safety net for an agent's mistakes, not a sandbox. It reads the command text before it runs, so it cannot see what a script does, what a variable holds (`rm -rf "$DIR"`), what a recursive search turns up (`grep -r KEY .`), or a download that is saved first and run later. Use containers or file permissions against an agent you do not trust.
 
 ## Build and test
 
@@ -41,3 +47,7 @@ Copy `target/release/agent-hook` onto `PATH`, then:
 - **Codex CLI:** merge `configs/codex-hooks.json` into `~/.codex/hooks.json`.
 - **OpenCode:** copy `configs/opencode-agent-hook.js` to `~/.config/opencode/plugins/agent-hook.js`.
 - **Pi:** copy `configs/pi-agent-hook.ts` to `~/.pi/agent/extensions/agent-hook.ts`.
+
+## License
+
+[MIT](LICENSE)
