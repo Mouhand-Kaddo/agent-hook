@@ -676,7 +676,7 @@ fn is_public_certificate_name(fname: &str) -> bool {
             .any(|marker| lower.contains(marker))
 }
 
-fn detect_secret_in_text(text: &str) -> Option<String> {
+pub(crate) fn detect_secret_in_text(text: &str) -> Option<String> {
     const PEM_HEADERS: &[&str] = &[
         concat!("-----BEGIN ", "RSA PRIVATE KEY-----"),
         concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----"),
