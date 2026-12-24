@@ -1,8 +1,11 @@
 use crate::adapter::{Decision, HookEvent, ToolKind};
+use crate::remote_code::{executes_stdin, executes_substituted_download, is_download};
+use crate::removal::{Find, check_rm, expand_place};
+use crate::secret_read::{files_read, split_git_subcommand};
 use crate::self_match::{SelfMatchOutcome, rewrite_self_match};
 use crate::shell::{
     expand_env_split_args, extract_nested_shell, is_cmd_subst_token, parse_pipelines,
-    parse_pipelines_checked, parse_shell_c_flag, unwrap_command,
+    parse_pipelines_checked, short_opt_takes_next_arg, unwrap_command,
 };
 use crate::workspace::append_private_file;
 use serde::Deserialize;
@@ -105,7 +108,11 @@ pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
             let Some(cmd) = event.command.as_deref() else {
                 return Decision::Allow;
             };
-            let decision = evaluate_shell(cmd, cwd, rules, 0);
+            let place = Place {
+                session: cwd,
+                dir: cwd,
+            };
+            let decision = evaluate_shell(cmd, place, rules, 0);
             if decision != Decision::Allow {
                 return decision;
             }
@@ -140,6 +147,17 @@ pub fn evaluate_pre_tool(event: &HookEvent, rules: &UserRules) -> Decision {
     }
 }
 
+/// Where a command runs: the agent's working directory, and the one after any `cd` so far.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Place<'a> {
+    pub(crate) session: Option<&'a Path>,
+    pub(crate) dir: Option<&'a Path>,
+}
+
+fn nesting_exceeded() -> Decision {
+    Decision::Deny("Shell command nesting exceeded maximum inspection depth".into())
+}
+
 fn resolve_effective_tokens(
     tokens: &[String],
     depth: u8,
@@ -158,9 +176,9 @@ fn resolve_effective_tokens(
     Ok(Some((exe.to_string(), args.to_vec())))
 }
 
-fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -> Decision {
+fn evaluate_shell(cmd: &str, place: Place, rules: &UserRules, depth: u8) -> Decision {
     if depth > 4 {
-        return Decision::Deny("Shell command nesting exceeded maximum inspection depth".into());
+        return nesting_exceeded();
     }
 
     for allow in &rules.allow_command_substrings {
@@ -180,98 +198,57 @@ fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -
         }
     }
 
-    let mut pending_ask: Option<Decision> = None;
     let parsed = parse_pipelines_checked(cmd, depth);
     if parsed.depth_exceeded {
-        return Decision::Deny("Shell command nesting exceeded maximum inspection depth".into());
+        return nesting_exceeded();
     }
+    let mut pending_ask: Option<Decision> = None;
+    let mut dir = place.dir.map(Path::to_path_buf);
     for pipeline in &parsed.pipelines {
-        if pipeline.cmds.len() >= 2 {
-            for pair in pipeline.cmds.windows(2) {
-                let Ok(left_res) = resolve_effective_tokens(&pair[0].tokens, depth) else {
-                    return Decision::Deny(
-                        "Shell command nesting exceeded maximum inspection depth".into(),
-                    );
-                };
-                let Ok(right_res) = resolve_effective_tokens(&pair[1].tokens, depth) else {
-                    return Decision::Deny(
-                        "Shell command nesting exceeded maximum inspection depth".into(),
-                    );
-                };
-                let left_exe = left_res.map(|(e, _)| e);
-                if matches!(left_exe.as_deref(), Some("curl" | "wget"))
-                    && right_res.is_some_and(|(exe, args)| executes_stdin(&exe, &args))
-                {
-                    return Decision::Deny(
-                        "Piping remote download (curl/wget) directly into a shell/interpreter is blocked"
-                            .into(),
-                    );
-                }
-            }
-        }
-
+        let mut downloading = false;
         for simple in &pipeline.cmds {
+            let place = Place {
+                session: place.session,
+                dir: dir.as_deref(),
+            };
             for redir in &simple.redirects {
                 if is_block_device(redir) {
                     return Decision::Deny(format!("Raw write to block device blocked: > {redir}"));
                 }
-                if let Some(reason) = check_protected_path(redir, cwd, rules) {
-                    return Decision::Deny(reason);
-                }
             }
-            for read_redir in &simple.read_redirects {
-                if let Some(reason) = check_protected_path(read_redir, cwd, rules) {
+            for path in simple.redirects.iter().chain(&simple.read_redirects) {
+                if let Some(reason) = check_protected_path(path, place.dir, rules) {
                     return Decision::Deny(reason);
                 }
             }
 
-            let Some((exe, args)) = unwrap_command(&simple.tokens) else {
-                continue;
+            let (exe, args) = match resolve_effective_tokens(&simple.tokens, depth) {
+                Ok(Some(command)) => command,
+                Ok(None) => continue,
+                Err(()) => return nesting_exceeded(),
             };
+            if downloading && executes_stdin(&exe, &args) {
+                return Decision::Deny(
+                    "Piping remote download (curl/wget) directly into a shell/interpreter is blocked"
+                        .into(),
+                );
+            }
+            downloading |= is_download(&exe);
 
-            if exe == "env"
-                && let Some(expanded) = expand_env_split_args(args)
+            match evaluate_command(&exe, &args, place, rules, depth) {
+                Decision::Allow => {}
+                d @ Decision::Ask(_) => {
+                    pending_ask.get_or_insert(d);
+                }
+                d => return d,
+            }
+            if exe == "cd"
+                && let Some(target) = args.iter().find(|a| !a.starts_with('-'))
+                && !target.contains('`')
+                && let Some(next) = expand_place(target, place.dir)
+                && !next.to_string_lossy().contains('$')
             {
-                let (eff_exe, eff_args) = match resolve_effective_tokens(&expanded, depth + 1) {
-                    Ok(Some(pair)) => pair,
-                    Ok(None) => continue,
-                    Err(()) => {
-                        return Decision::Deny(
-                            "Shell command nesting exceeded maximum inspection depth".into(),
-                        );
-                    }
-                };
-                if let Some(inner) = extract_nested_shell(&eff_exe, &eff_args) {
-                    match evaluate_shell(&inner, cwd, rules, depth + 1) {
-                        d @ Decision::Deny(_) => return d,
-                        d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
-                        _ => {}
-                    }
-                }
-                if let Some(decision) = check_single_command(&eff_exe, &eff_args, cwd, rules) {
-                    match decision {
-                        d @ Decision::Deny(_) => return d,
-                        d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-
-            if let Some(inner) = extract_nested_shell(exe, args) {
-                match evaluate_shell(&inner, cwd, rules, depth + 1) {
-                    d @ Decision::Deny(_) => return d,
-                    d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
-                    _ => {}
-                }
-            }
-
-            if let Some(decision) = check_single_command(exe, args, cwd, rules) {
-                match decision {
-                    d @ Decision::Deny(_) => return d,
-                    d @ Decision::Ask(_) if pending_ask.is_none() => pending_ask = Some(d),
-                    _ => {}
-                }
+                dir = Some(next);
             }
         }
     }
@@ -279,46 +256,85 @@ fn evaluate_shell(cmd: &str, cwd: Option<&Path>, rules: &UserRules, depth: u8) -
     pending_ask.unwrap_or(Decision::Allow)
 }
 
-fn executes_stdin(exe: &str, args: &[String]) -> bool {
-    let has_operand = args
-        .iter()
-        .any(|a| !a.starts_with('-') && !a.starts_with('+'));
-    match exe {
-        "sh" | "bash" | "zsh" | "dash" => {
-            let runs_c_string = args.iter().any(|a| parse_shell_c_flag(a).0);
-            let reads_stdin = args.iter().any(|a| a == "-s" || a == "-");
-            !runs_c_string && (reads_stdin || !has_operand)
-        }
-        "python" | "python3" | "perl" => {
-            let inline_program = args
-                .iter()
-                .any(|a| matches!(a.as_str(), "-c" | "-m" | "-e" | "-E"));
-            !inline_program && !has_operand
-        }
-        _ => false,
+/// Check one command, and any command it carries in its arguments.
+fn evaluate_command(
+    exe: &str,
+    args: &[String],
+    place: Place,
+    rules: &UserRules,
+    depth: u8,
+) -> Decision {
+    if executes_substituted_download(exe, args) {
+        return Decision::Deny(
+            "Piping remote download (curl/wget) directly into a shell/interpreter is blocked"
+                .into(),
+        );
     }
+    let mut decisions = Vec::new();
+    if let Some(inner) = extract_nested_shell(exe, args) {
+        decisions.push(evaluate_shell(&inner, place, rules, depth + 1));
+    }
+    let mut carried = Vec::new();
+    if exe == "find" {
+        let find = Find::parse(args);
+        decisions.extend(find.check_deletion(place, rules));
+        carried = find.commands;
+    } else if exe == "xargs" {
+        carried.push(xargs_command(args).to_vec());
+    }
+    for tokens in &carried {
+        match resolve_effective_tokens(tokens, depth + 1) {
+            Ok(Some((exe, args))) => {
+                decisions.push(evaluate_command(&exe, &args, place, rules, depth + 1));
+            }
+            Ok(None) => {}
+            Err(()) => return nesting_exceeded(),
+        }
+    }
+    decisions.extend(check_single_command(exe, args, place, rules));
+
+    let mut pending_ask = None;
+    for decision in decisions {
+        match decision {
+            Decision::Deny(_) => return decision,
+            Decision::Ask(_) => {
+                pending_ask.get_or_insert(decision);
+            }
+            _ => {}
+        }
+    }
+    pending_ask.unwrap_or(Decision::Allow)
+}
+
+fn xargs_command(args: &[String]) -> &[String] {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        if !arg.starts_with('-') {
+            break;
+        }
+        let takes_value = short_opt_takes_next_arg(arg, b"InPLdaEs")
+            || matches!(
+                arg.as_str(),
+                "--max-args" | "--max-procs" | "--max-chars" | "--arg-file" | "--delimiter"
+            );
+        i += if takes_value { 2 } else { 1 };
+    }
+    args.get(i..).unwrap_or_default()
 }
 
 fn check_single_command(
     exe: &str,
     args: &[String],
-    cwd: Option<&Path>,
+    place: Place,
     rules: &UserRules,
 ) -> Option<Decision> {
-    if matches!(
-        exe,
-        "cat" | "head" | "tail" | "less" | "more" | "bat" | "nl" | "tee" | "cp"
-    ) {
-        for a in args {
-            if !a.starts_with('-')
-                && let Some(reason) = check_protected_path(a, cwd, rules)
-            {
-                return Some(Decision::Deny(reason));
-            }
+    for path in files_read(exe, args) {
+        if let Some(reason) = check_protected_path(&path, place.dir, rules) {
+            return Some(Decision::Deny(reason));
         }
     }
     if exe == "rm" {
-        return check_rm(args);
+        return check_rm(args, place, rules);
     }
     if exe.starts_with("mkfs") || matches!(exe, "wipefs" | "fdisk" | "parted") {
         return Some(Decision::Deny(format!(
@@ -398,93 +414,26 @@ fn check_single_command(
     None
 }
 
-fn check_rm(args: &[String]) -> Option<Decision> {
-    let mut recursive = false;
-    let mut force = false;
-    let mut targets = Vec::new();
-    let mut after_dashdash = false;
-
-    for a in args {
-        if !after_dashdash && a == "--" {
-            after_dashdash = true;
-            continue;
-        }
-        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
-            if a == "--recursive" {
-                recursive = true;
-            } else if a == "--force" {
-                force = true;
-            } else if !a.starts_with("--") {
-                if a.contains('r') || a.contains('R') {
-                    recursive = true;
-                }
-                if a.contains('f') {
-                    force = true;
-                }
-            }
-        } else {
-            targets.push(a.as_str());
-        }
-    }
-
-    if !recursive {
-        return None;
-    }
-
-    for target in targets {
-        let trimmed = target.trim_end_matches('/');
-        let is_catastrophic = target == "/"
-            || target == "/*"
-            || trimmed.is_empty()
-            || matches!(
-                trimmed,
-                "~" | "~/*"
-                    | "$HOME"
-                    | "${HOME}"
-                    | "/etc"
-                    | "/usr"
-                    | "/var"
-                    | "/bin"
-                    | "/sbin"
-                    | "/lib"
-                    | "/lib64"
-                    | "/boot"
-                    | "/home"
-                    | "/root"
-                    | "/System"
-                    | "/Users"
-                    | ".."
-                    | "."
-            )
-            || target.starts_with("$HOME/*")
-            || target.starts_with("${HOME}/*");
-
-        if is_catastrophic && (force || target == "/" || target == "/*" || target == "~") {
-            return Some(Decision::Deny(format!(
-                "Catastrophic recursive rm blocked on target: {target}"
-            )));
-        }
-    }
-    None
-}
-
 fn check_git(args: &[String]) -> Option<Decision> {
-    let mut i = 0;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
-            i += 2;
-        } else if a.starts_with('-') || is_cmd_subst_token(a) {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let sub = args.get(i)?.as_str();
-    let rest = &args[i + 1..];
+    let (sub, rest) = split_git_subcommand(args)?;
 
     match sub {
         "push" => {
+            let deletes = rest.iter().any(|a| a == "--delete" || a == "-d");
+            let removes_protected = rest.iter().any(|a| {
+                let branch = a.strip_prefix(':').or(deletes.then_some(a.as_str()));
+                branch.is_some_and(|b| {
+                    matches!(
+                        b.strip_prefix("refs/heads/").unwrap_or(b),
+                        "main" | "master"
+                    )
+                })
+            });
+            if removes_protected {
+                return Some(Decision::Deny(
+                    "git push that deletes main/master is blocked".into(),
+                ));
+            }
             let has_force = rest.iter().any(|a| {
                 a == "--force"
                     || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
@@ -525,22 +474,42 @@ fn check_git(args: &[String]) -> Option<Decision> {
                 ));
             }
         }
+        "checkout" | "restore" | "switch" => {
+            let has = |long: &str, short: char| {
+                rest.iter()
+                    .take_while(|a| *a != "--")
+                    .any(|a| a == long || (is_short_flags(a) && a.contains(short)))
+            };
+            let only_unstages = sub == "restore" && has("--staged", 'S') && !has("--worktree", 'W');
+            let whole_tree = rest
+                .iter()
+                .any(|a| matches!(a.as_str(), "." | "./" | ":/" | ":/." | "*"));
+            let forced = sub != "restore"
+                && (has("--force", 'f') || (sub == "switch" && has("--discard-changes", 'f')));
+            if forced || (sub != "switch" && whole_tree && !only_unstages) {
+                return Some(Decision::Deny(format!(
+                    "git {sub} here discards all uncommitted work and is blocked; name the files to restore"
+                )));
+            }
+        }
         "clean" => {
-            let has_f = rest.iter().any(|a| {
-                a == "--force" || (a.starts_with('-') && !a.starts_with("--") && a.contains('f'))
-            });
-            let has_dx = rest.iter().any(|a| {
-                a.starts_with('-') && !a.starts_with("--") && (a.contains('d') || a.contains('x'))
-            });
-            if has_f && has_dx {
+            let has = |long: &str, short: char| {
+                rest.iter()
+                    .any(|a| a == long || (is_short_flags(a) && a.contains(short)))
+            };
+            if has("--force", 'f') && !has("--dry-run", 'n') {
                 return Some(Decision::Deny(
-                    "git clean -fd/-fx deletes untracked files permanently and is blocked".into(),
+                    "git clean -f deletes untracked files permanently and is blocked".into(),
                 ));
             }
         }
         _ => {}
     }
     None
+}
+
+fn is_short_flags(arg: &str) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--")
 }
 
 fn is_block_device(path: &str) -> bool {
