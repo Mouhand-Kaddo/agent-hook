@@ -1,5 +1,7 @@
 import json
 import os
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 import subprocess
 import tempfile
@@ -28,6 +30,7 @@ class StopCheck(unittest.TestCase):
             GIT_CONFIG_NOSYSTEM="1",
             GIT_CONFIG_GLOBAL=os.devnull,
         )
+        self.transcript = base / "session.jsonl"
         self.git("init", "-q")
         self.file = self.repo / "old.py"
         self.file.write_text("x = 1  # type: ignore[arg-type]\ny = 2\n")
@@ -134,6 +137,171 @@ class StopCheck(unittest.TestCase):
         mine.symlink_to(other)
         self.stop("no_files", agent_hook=scope)
         self.assertEqual(other.read_text(), original)
+
+    def tool_call(self, name, tool_input, started, finished, is_error=False, log=None):
+        log = log or self.transcript
+        log.parent.mkdir(parents=True, exist_ok=True)
+        call_id = f"call-{started}-{name}"
+        with log.open("a") as lines:
+            for kind, at, block in [
+                (
+                    "assistant",
+                    started,
+                    {"type": "tool_use", "id": call_id, "name": name, "input": tool_input},
+                ),
+                (
+                    "user",
+                    finished,
+                    {"type": "tool_result", "tool_use_id": call_id, "is_error": is_error},
+                ),
+            ]:
+                timestamp = datetime.fromtimestamp(at, timezone.utc).isoformat()
+                entry = {
+                    "type": kind,
+                    "timestamp": timestamp.replace("+00:00", "Z"),
+                    "message": {"content": [block]},
+                }
+                lines.write(json.dumps(entry) + "\n")
+
+    def session_stop(self, outcome, **payload):
+        return self.stop(outcome, transcript_path=str(self.transcript), **payload)
+
+    def dirty(self, name):
+        path = self.repo / name
+        path.write_text("x = 1  # noqa: E501\n")
+        return path
+
+    def test_file_dirty_before_the_session_is_not_reported(self):
+        self.dirty("yours.py")
+        later = time.time() + 5
+        self.tool_call("Bash", {"command": "cat yours.py"}, later, later + 1)
+        self.session_stop("no_files")
+
+    def test_only_the_files_the_session_edited_are_reported(self):
+        self.dirty("yours.py")
+        mine = self.dirty("mine.py")
+        later = time.time() + 5
+        self.tool_call("Edit", {"file_path": str(mine)}, later, later + 1)
+        reason = self.session_stop("failed")
+        self.assertIn("mine.py", reason)
+        self.assertNotIn("yours.py", reason)
+
+    def test_refused_edit_does_not_make_a_file_the_sessions(self):
+        yours = self.dirty("yours.py")
+        later = time.time() + 5
+        self.tool_call("Edit", {"file_path": str(yours)}, later, later + 1, True)
+        self.session_stop("no_files")
+
+    def test_file_written_while_a_command_ran_is_reported(self):
+        started = time.time() - 1
+        self.dirty("generated.py")
+        self.tool_call("Bash", {"command": "./generate"}, started, time.time() + 1)
+        self.assertIn("generated.py", self.session_stop("failed"))
+
+    def test_file_moved_by_a_command_is_reported(self):
+        old = self.dirty("before.py")
+        os.utime(old, (1, 1))
+        started = time.time() - 1
+        old.rename(self.repo / "after.py")
+        self.tool_call("Bash", {"command": "mv b* a*"}, started, time.time() + 1)
+        self.assertIn("after.py", self.session_stop("failed"))
+
+    def test_long_command_must_name_a_file_changed_meanwhile(self):
+        started = time.time() - 300
+        self.dirty("yours.py")
+        self.tool_call("Bash", {"command": "pytest"}, started, time.time() + 1)
+        self.session_stop("no_files")
+        self.tool_call(
+            "Bash", {"command": "slow-fix yours.py"}, started + 1, time.time() + 1
+        )
+        self.assertIn("yours.py", self.session_stop("failed"))
+
+    def test_background_command_is_followed_after_it_returns(self):
+        started = time.time() - 300
+        self.dirty("built.py")
+        command = {"command": "build > built.py", "run_in_background": True}
+        self.tool_call("Bash", command, started, started + 1)
+        self.assertIn("built.py", self.session_stop("failed"))
+
+    def test_subagent_edits_belong_to_the_session_and_to_that_subagent_only(self):
+        mine = self.dirty("mine.py")
+        later = time.time() + 5
+        self.tool_call("Bash", {"command": "true"}, later, later + 1)
+        subagents = self.transcript.with_suffix("") / "subagents"
+        self.tool_call(
+            "Write",
+            {"file_path": str(mine)},
+            later,
+            later + 1,
+            log=subagents / "agent-writer.jsonl",
+        )
+        self.tool_call(
+            "Bash",
+            {"command": "cat mine.py"},
+            later,
+            later + 1,
+            log=subagents / "agent-reader.jsonl",
+        )
+        self.assertIn("mine.py", self.session_stop("failed"))
+        self.assertIn("mine.py", self.session_stop("failed", agent_id="writer"))
+        self.session_stop("no_files", agent_id="reader")
+
+    def test_codex_file_changes_and_commands_are_read(self):
+        mine = self.dirty("mine.py")
+        ran = self.dirty("ran.py")
+        os.utime(mine, (1, 1))
+        now = int(time.time() * 1000)
+        items = [
+            (
+                {
+                    "type": "FileChange",
+                    "status": "completed",
+                    "changes": {str(mine): {"type": "update"}},
+                },
+                now + 5000,
+            ),
+            (
+                {"type": "CommandExecution", "command": ["bash", "-lc", "sed -i s/a/b/ ran.py"]},
+                now - 1000,
+            ),
+        ]
+        with self.transcript.open("w") as lines:
+            for item, started in items:
+                payload = {
+                    "type": "item_completed",
+                    "item": item,
+                    "started_at_ms": started,
+                    "completed_at_ms": started + 2000,
+                }
+                lines.write(json.dumps({"type": "event_msg", "payload": payload}) + "\n")
+        reason = self.session_stop("failed")
+        self.assertIn("mine.py", reason)
+        self.assertIn(ran.name, reason)
+
+    def test_unknown_transcript_checks_every_dirty_file(self):
+        self.dirty("some.py")
+        self.transcript.write_text('{"step_index": 1}\n')
+        self.assertIn("some.py", self.session_stop("failed"))
+        self.transcript.unlink()
+        self.assertIn("some.py", self.session_stop("failed"))
+
+    def test_answered_report_is_not_repeated_until_it_changes(self):
+        self.dirty("mine.py")
+        self.stop("failed")
+        self.stop("failed")
+        self.stop("recursion", stop_hook_active=True)
+        self.stop("answered")
+        self.stop("answered")
+        self.dirty("another.py")
+        self.assertIn("another.py", self.stop("failed"))
+        self.stop("recursion", stop_hook_active=True)
+        self.stop("answered")
+        (self.repo / "mine.py").unlink()
+        (self.repo / "another.py").unlink()
+        self.stop("no_files")
+        self.dirty("mine.py")
+        self.dirty("another.py")
+        self.stop("failed")
 
 
 if __name__ == "__main__":
