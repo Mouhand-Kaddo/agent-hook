@@ -26,7 +26,7 @@ One Rust binary that hooks **Claude Code**, **Antigravity**, **Codex CLI**, **Op
   - Reads usage from the last recorded reply, so it leaves out the newest tool results. Subagents get their own count. Prints nothing until a reply is recorded, including right after a compaction.
 - `issue` stores complaints that agents file about what slowed them down, for you to review and fix later.
   - `issue add` reads `title:`, `happened:`, `reproduce:` and `cost:` from stdin. All four are required, and a report containing an API key is refused.
-  - `issue list [--all]`, `issue show ID` and `issue close ID [NOTE]` are for the review.
+  - `issue list [--all]`, `issue show ID` and `issue close ID fixed|wontfix WHY` are for the review. Closing needs both the reason and a why.
   - Each issue is a JSON file in `~/.local/share/agent-hook/issues` (`$XDG_DATA_HOME` is respected) with the repo and commit it came from. Issues filed in a worktree name the main checkout. Each machine keeps its own.
   - Agents file issues because their instructions say so; no hook forces it.
 - `statusline` prints the Claude Code status line.

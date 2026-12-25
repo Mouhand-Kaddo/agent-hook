@@ -17,9 +17,34 @@ USAGE:
   EOF
   agent-hook issue list [--all]     open issues from every repo (--all adds closed ones)
   agent-hook issue show ID          one issue in full
-  agent-hook issue close ID [NOTE]  mark an issue fixed or dismissed";
+  agent-hook issue close ID fixed|wontfix WHY
+                                    close an issue and say why";
 
 const FIELDS: [&str; 4] = ["title", "happened", "reproduce", "cost"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum CloseReason {
+    Fixed,
+    Wontfix,
+}
+
+impl CloseReason {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "fixed" => Some(Self::Fixed),
+            "wontfix" => Some(Self::Wontfix),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Fixed => "fixed",
+            Self::Wontfix => "wontfix",
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Issue {
@@ -32,6 +57,7 @@ struct Issue {
     commit: Option<String>,
     created_at: u64,
     closed_at: Option<u64>,
+    close_reason: Option<CloseReason>,
     close_note: Option<String>,
 }
 
@@ -186,7 +212,7 @@ pub fn run_issue(args: &[String]) -> i32 {
         ["list"] => list(false),
         ["list", "--all"] => list(true),
         ["show", id] => show(id),
-        ["close", id, note @ ..] => close(id, &note.join(" ")),
+        ["close", id, reason, why @ ..] => close(id, reason, &why.join(" ")),
         [] | ["-h" | "--help" | "help"] => Ok(USAGE.to_string()),
         _ => Err(USAGE.to_string()),
     };
@@ -222,6 +248,7 @@ fn add() -> Result<String, String> {
         commit: git_output(&["rev-parse", "--short", "HEAD"]),
         created_at: now(),
         closed_at: None,
+        close_reason: None,
         close_note: None,
     })?;
     Ok(format!("Filed #{id}: {title}"))
@@ -250,10 +277,10 @@ fn summary(issue: &Issue, now: u64) -> String {
     let repo = Path::new(&issue.repo)
         .file_name()
         .map_or(issue.repo.as_str().into(), |name| name.to_string_lossy());
-    let state = if issue.closed_at.is_some() {
-        " [closed]"
-    } else {
-        ""
+    let state = match (issue.closed_at, issue.close_reason) {
+        (None, _) => String::new(),
+        (Some(_), None) => " [closed]".into(),
+        (Some(_), Some(reason)) => format!(" [{}]", reason.name()),
     };
     format!(
         "#{}  {}  {repo}  {}{state}",
@@ -283,6 +310,9 @@ fn show(id: &str) -> Result<String, String> {
     );
     if let Some(closed_at) = issue.closed_at {
         output.push_str(&format!("\n\nClosed {} ago", age(closed_at, now)));
+        if let Some(reason) = issue.close_reason {
+            output.push_str(&format!(" as {}", reason.name()));
+        }
         if let Some(note) = &issue.close_note {
             output.push_str(&format!(": {note}"));
         }
@@ -290,16 +320,29 @@ fn show(id: &str) -> Result<String, String> {
     Ok(output)
 }
 
-fn close(id: &str, note: &str) -> Result<String, String> {
+fn close(id: &str, reason: &str, why: &str) -> Result<String, String> {
+    let Some(reason) = CloseReason::parse(reason) else {
+        return Err(format!("'{reason}' is not fixed or wontfix\n{USAGE}"));
+    };
+    let why = why.trim();
+    if why.is_empty() {
+        return Err(format!("say why it is {}\n{USAGE}", reason.name()));
+    }
     let store = Store::open_default()?;
     let mut issue = store.load(parse_id(id)?)?;
     if issue.closed_at.is_some() {
         return Err(format!("#{} is already closed", issue.id));
     }
     issue.closed_at = Some(now());
-    issue.close_note = Some(note.trim().to_string()).filter(|note| !note.is_empty());
+    issue.close_reason = Some(reason);
+    issue.close_note = Some(why.to_string());
     store.write(&store.path(issue.id), &issue)?;
-    Ok(format!("Closed #{}: {}", issue.id, issue.title))
+    Ok(format!(
+        "Closed #{} as {}: {}",
+        issue.id,
+        reason.name(),
+        issue.title
+    ))
 }
 
 fn parse_id(id: &str) -> Result<u32, String> {

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import tempfile
@@ -64,11 +65,26 @@ class Issues(unittest.TestCase):
         self.assertIn("run `make test` $(five) times", shown)
         self.assertIn("10 minutes and 3 reruns", shown)
 
-        self.issue("close", "#1", "pinned", "the clock")
-        self.assertIn("No issues", self.issue("list"))
-        self.assertIn("[closed]", self.issue("list", "--all"))
-        self.assertIn("pinned the clock", self.issue("show", "1"))
         self.issue("close", "1", code=2)
+        self.issue("close", "1", "pinned", "the clock", code=2)
+        self.issue("close", "1", "wontfix", code=2)
+        self.assertIn("Flaky login test", self.issue("list"))
+
+        self.issue("close", "#1", "fixed", "pinned", "the clock")
+        self.assertIn("No issues", self.issue("list"))
+        self.assertIn("[fixed]", self.issue("list", "--all"))
+        self.assertIn("as fixed: pinned the clock", self.issue("show", "1"))
+        self.issue("close", "1", "wontfix", "changed my mind", code=2)
+
+    def test_reads_issues_closed_before_reasons_existed(self):
+        self.issue("add", report=REPORT.format(title="Old one"))
+        self.issue("close", "1", "wontfix", "rare")
+        stored = self.base / "data/agent-hook/issues/1.json"
+        issue = json.loads(stored.read_text())
+        del issue["close_reason"]
+        stored.write_text(json.dumps(issue))
+        self.assertIn("[closed]", self.issue("list", "--all"))
+        self.assertIn("ago: rare", self.issue("show", "1"))
 
     def test_worktree_issue_names_the_main_checkout(self):
         worktree = self.base / "wt-42"
