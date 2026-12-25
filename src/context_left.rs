@@ -52,7 +52,7 @@ fn thousands(tokens: u64) -> String {
     format!("{}k", (tokens + 500) / 1000)
 }
 
-fn transcript_path(payload: &Value) -> Option<PathBuf> {
+pub(crate) fn transcript_path(payload: &Value) -> Option<PathBuf> {
     let session = PathBuf::from(payload.get("transcript_path")?.as_str()?);
     Some(match payload.get("agent_id").and_then(Value::as_str) {
         Some(id) => session

@@ -1,4 +1,5 @@
 mod checks;
+mod session;
 mod suppressions;
 
 use crate::adapter::{Agent, read_stdin_json_strict};
@@ -10,6 +11,8 @@ use crate::workspace::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use session::SessionWork;
+use std::cell::LazyCell;
 use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -58,7 +61,9 @@ pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
     let worker = payload.get("agent_id").and_then(Value::as_str);
     let mut report = Report::default();
     let outcome = match input.as_ref() {
-        Ok(_) => check(payload, agent, rules, &mut report),
+        Ok(_) => check(payload, agent, rules, &mut report).map(|outcome| {
+            AnsweredReport::for_session(payload, agent).settle(outcome, &mut report)
+        }),
         Err(_) => Err("Malformed Stop payload".into()),
     }
     .unwrap_or_else(|err| {
@@ -101,6 +106,58 @@ pub fn run_stop_check(explicit_agent: Option<Agent>, rules: &UserRules) -> i32 {
         "Stop-hook check: fix issues caused by your changes. Leave unrelated work alone. Justify any new suppressions.\n\n{excerpt}"
     );
     emit_stop(agent, Some(&reason))
+}
+
+struct AnsweredReport {
+    dir: PathBuf,
+    sent: PathBuf,
+    answered: PathBuf,
+}
+
+impl AnsweredReport {
+    fn for_session(payload: &Value, agent: Agent) -> Self {
+        let dir = default_cache_dir().join("stop");
+        let key = fnv1a_hex(session_identity(payload, agent).as_bytes());
+        Self {
+            sent: dir.join(format!("{key}.sent")),
+            answered: dir.join(format!("{key}.answered")),
+            dir,
+        }
+    }
+
+    fn settle(&self, outcome: &'static str, report: &mut Report) -> &'static str {
+        match outcome {
+            "recursion" => {
+                let _ = fs::rename(&self.sent, &self.answered);
+            }
+            "failed" => {
+                let digest = fnv1a_hex(report.issues.join("\n").as_bytes());
+                if is_private_owned_file(&self.answered)
+                    && fs::read_to_string(&self.answered).is_ok_and(|seen| seen == digest)
+                {
+                    report.issues.clear();
+                    return "answered";
+                }
+                if ensure_private_dir(&default_cache_dir()) {
+                    write_private_file_atomic(&self.dir, &self.sent, digest.as_bytes());
+                }
+            }
+            "passed" | "cached" | "unavailable" | "no_files" => {
+                let _ = fs::remove_file(&self.sent);
+                let _ = fs::remove_file(&self.answered);
+            }
+            _ => {}
+        }
+        outcome
+    }
+}
+
+fn session_identity(payload: &Value, agent: Agent) -> String {
+    format!(
+        "{agent:?}:{:?}:{:?}",
+        payload.get("session_id").or(payload.get("conversationId")),
+        payload.get("agent_id")
+    )
 }
 
 fn check(
@@ -148,7 +205,11 @@ fn check(
         .transpose()
         .map_err(|_| "Invalid agent_hook scope")?;
     report.fix = scope.as_ref().is_some_and(|s| s.isolated);
-    let changes = changes(&root, rules, scope.as_ref())?;
+    let work = LazyCell::new(|| SessionWork::load(payload));
+    let changes = changes(&root, rules, report.fix, |path, full, meta| match &scope {
+        Some(scope) => scope.owned_files.contains(path),
+        None => work.as_ref().is_none_or(|work| work.changed(full, meta)),
+    })?;
     report.files = changes.files.len();
     if changes.files.is_empty() {
         return Ok("no_files");
@@ -156,14 +217,7 @@ fn check(
     let plan = checks::plan(&root, &changes.files, report.fix);
     let cache = default_cache_dir();
     let dir = cache.join("stop");
-    let key = fnv1a_hex(
-        format!(
-            "{root:?}:{agent:?}:{:?}:{:?}",
-            payload.get("session_id").or(payload.get("conversationId")),
-            payload.get("agent_id")
-        )
-        .as_bytes(),
-    );
+    let key = fnv1a_hex(format!("{root:?}:{}", session_identity(payload, agent)).as_bytes());
     let state = dir.join(format!("{key}.state"));
     let fix = report.fix;
     let fingerprint = || checks::fingerprint(&root, &changes, &plan, fix);
@@ -221,7 +275,12 @@ fn git(root: &Path) -> Command {
     cmd
 }
 
-fn changes(root: &Path, rules: &UserRules, scope: Option<&Scope>) -> Result<Changes, String> {
+fn changes(
+    root: &Path,
+    rules: &UserRules,
+    isolated: bool,
+    in_scope: impl Fn(&str, &Path, &fs::Metadata) -> bool,
+) -> Result<Changes, String> {
     let out = git(root)
         .args([
             "status",
@@ -255,15 +314,15 @@ fn changes(root: &Path, rules: &UserRules, scope: Option<&Scope>) -> Result<Chan
             changes.deleted.push(path.to_owned());
             continue;
         }
-        if scope.is_some_and(|s| !s.owned_files.contains(path)) {
-            continue;
-        }
         let full = root.join(path);
         let meta = fs::symlink_metadata(&full).map_err(|e| format!("{path}: {e}"))?;
         if !meta.is_file() || full.canonicalize().ok().as_ref() != Some(&full) {
             continue;
         }
-        if scope.is_some_and(|s| s.isolated) && meta.nlink() != 1 {
+        if !in_scope(path, &full, &meta) {
+            continue;
+        }
+        if isolated && meta.nlink() != 1 {
             return Err(format!("Refusing to format hard-linked file {path}"));
         }
         if raw.starts_with(b"??") {
