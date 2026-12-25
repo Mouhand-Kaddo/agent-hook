@@ -24,16 +24,24 @@ use std::process;
 use stop_check::run_stop_check;
 use wait::check_foreground_wait;
 
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AGENT_HOOK_COMMIT"),
+    ")"
+);
+
 fn print_usage() {
     eprintln!(
-        "agent-hook v0.2.0 — cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi)\n\
+        "agent-hook v{VERSION} — cross-agent hook binary (Claude Code, Antigravity, Codex, OpenCode, Pi)\n\
          \n\
          USAGE:\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] pre-tool\n\
            agent-hook [--agent auto|claude|agy|codex|opencode|pi] [--config PATH] stop-check\n\
            agent-hook context-left\n\
            agent-hook issue add|list|show|close\n\
-           agent-hook statusline\n"
+           agent-hook statusline\n\
+           agent-hook --version\n"
     );
 }
 
@@ -51,6 +59,11 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
         print_usage();
+        process::exit(0);
+    }
+
+    if matches!(args[0].as_str(), "-V" | "--version" | "version") {
+        println!("agent-hook {VERSION}");
         process::exit(0);
     }
 

@@ -47,7 +47,7 @@ python3 bench_eval.py
 
 ## Install
 
-Copy `target/release/agent-hook` onto `PATH`, then:
+Copy `target/release/agent-hook` onto `PATH`. `agent-hook --version` names the commit it was built from, with `-dirty` when tracked files had uncommitted changes. Then:
 
 - **Shared rules:** copy `configs/rules.json` to `~/.config/agent-hook/rules.json` and list your project folders in `trusted_roots`.
 - **Claude Code:** merge `configs/claude-settings.json` into `~/.claude/settings.json`.
